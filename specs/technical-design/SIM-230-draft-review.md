@@ -1,7 +1,7 @@
 # SIM-230: Drafting Assistant — AI review suggestions after every draft — technical design
 
 - **Requirements:** `specs/requirements/SIM-230-draft-review.md`
-- **Status:** draft
+- **Status:** approved (tech lead, 2026-11-30)
 - **Approver:** tech lead
 - **Risk:** needs-human-review (changes the `ai_response` socket payload; adds
   a billed model call; sends case content to a model; uses the sharing gate)
@@ -378,6 +378,9 @@ sizes via `chars()`.
   is a translated-language AI review wanted later?
 
 ## Decisions
+- **Unredacted text to the model is accepted** (tech lead, 2026-11-30),
+  the same as the drafting render call. Nothing but counts and sizes is
+  logged (Risk & Backlogs R-27).
 - Review only from `_render_and_attach`; translate and finalize clear the
   stored review rather than carrying a review of different text.
 - Standard-part checks run only without a template outline.

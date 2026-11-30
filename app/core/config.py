@@ -421,6 +421,14 @@ class Settings(BaseSettings):
     # the base's blocks (changed or removed / all) comes as a clean file.
     draft_revisions_as_tracked_changes: bool = False
     draft_tracked_changes_max_changed_ratio: float = 0.4
+    # SIM-230: a review after every delivered draft (free checks plus one
+    # routed model call, task "draft_review") returned as ai_response.draftReview.
+    # ENABLED=false removes the field; AI_ENABLED=false keeps the free checks
+    # only (no model call). The model call is bounded by the timeout; past it
+    # the review falls back to the free checks (status "partial").
+    draft_review_enabled: bool = True
+    draft_review_ai_enabled: bool = True
+    draft_review_timeout_seconds: float = 45.0
     chirp_region: str = "us"  # Speech-to-Text V2 regional endpoint (us / eu / asia)
     audio_languages: str = (
         "en-IN,hi-IN"  # Comma-separated language codes (Chirp 3 diarization-supported)

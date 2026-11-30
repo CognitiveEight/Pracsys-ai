@@ -4033,3 +4033,126 @@ def build_router_prompt(
     )
 
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# SIM-230) Review of a delivered draft (route key ``draft_review``)
+# ---------------------------------------------------------------------------
+
+DRAFT_REVIEW_INSTRUCTION = """You are a senior Indian litigation lawyer reviewing
+a draft prepared by a colleague before it is filed or sent. You do NOT
+rewrite the draft. You list only what is still MISSING or INCONSISTENT, most
+important first, so the colleague can fix it.
+
+Look for, in this order of importance:
+- legal_requisite: a requirement of Indian procedure or law the document
+  needs and does not meet (e.g. statutory notice period, limitation,
+  jurisdiction and cause-of-action paragraphs, valuation and court fee,
+  affidavit in support, verification under the CPC, mandatory statements of
+  the relevant special act). Current criminal law is the BNS, BNSS and BSA;
+  cite the IPC, CrPC or Indian Evidence Act only as superseded law that still
+  governs facts before 1 July 2024, never as current law. Civil procedure is
+  the CPC; name special acts where they apply.
+- missing_fact: a fact that IS in the case material you are given and that
+  the draft should use but does not. Every missing_fact item MUST carry
+  `evidence`: a short quote copied word for word from the case material. If
+  you cannot quote it, do not report it.
+- annexure: a document the draft refers to as an annexure or exhibit but does
+  not list, number or describe consistently.
+- consistency: names, dates, amounts or references that differ between two
+  places in the draft, or between the draft and the case material.
+- formatting: numbering, headings or layout that would be returned by a court
+  registry or look unprofessional.
+
+Rules:
+- Never invent a fact, a name, a date, an amount or a provision.
+- Do not repeat anything listed under ALREADY REPORTED.
+- At most 8 items. Fewer is better than weak items; return an empty list if
+  the draft is ready.
+- `severity`: high = the document cannot be filed/sent as is; medium = it
+  weakens the document; low = polish.
+- `title`: one line, at most 100 characters. `detail`: what is missing and
+  where, at most 500 characters. `location`: the heading it concerns, if any.
+- `applyInstruction`: an instruction to the drafting assistant, at most 350
+  characters, starting "Revise the draft to ...". When the value needed is not
+  in the case material, write "Ask me for ... and add it to ..." instead.
+- Return ONLY JSON: {"suggestions": [{"category", "severity", "title",
+  "detail", "location", "applyInstruction", "evidence"}]}.
+"""
+
+
+def build_draft_review_prompt(
+    *,
+    draft_markdown: str,
+    role: str,
+    draft_title: str = "",
+    document_type: str = "",
+    template_tone: str = "",
+    filing_context: str = "",
+    guardrail_level: str = "",
+    case_summary: str = "",
+    case_facts_brief: str = "",
+    applicable_laws_brief: str = "",
+    already_reported: Optional[List[str]] = None,
+    categories: Optional[Any] = None,
+) -> str:
+    """Build the user prompt for the draft review (SIM-230).
+
+    Carries the draft, its blueprint, the case brief the draft was written
+    from and the free-check findings. App users (participants, the asker)
+    are never part of it.
+    """
+    role_upper = (role or DEFAULT_WORKSPACE_ROLE).strip().upper()
+    blueprint = [
+        "- title: {}".format((draft_title or "(untitled)").strip()),
+        "- document type: {}".format((document_type or "(not classified)").strip()),
+    ]
+    if template_tone:
+        blueprint.append("- tone: {}".format(template_tone.strip()))
+    if filing_context:
+        blueprint.append("- filing context: {}".format(filing_context.strip()))
+    if guardrail_level:
+        blueprint.append("- guardrail level: {}".format(guardrail_level.strip()))
+    reported = [str(t).strip() for t in (already_reported or []) if str(t).strip()]
+    reported_block = "\n".join("- {}".format(t) for t in reported) or "- (nothing)"
+    cats = ", ".join(categories or ())
+    return """REVIEW AS COUNSEL FOR: {role} (the workspace role; frame every
+requisite and gap from this side, under Indian law: BNS/BNSS/BSA, CPC and the
+relevant special acts).
+
+DRAFT BLUEPRINT:
+{blueprint}
+
+CASE MATERIAL (the only source of facts; quote `evidence` from here):
+CASE SUMMARY:
+{summary}
+
+CASE FACTS:
+{facts}
+
+APPLICABLE LAWS (as identified for the case):
+{laws}
+
+ALREADY REPORTED (do not repeat):
+{reported}
+
+ALLOWED CATEGORIES: {cats}
+
+DRAFT TO REVIEW:
+\"\"\"
+{draft}
+\"\"\"
+
+TASK: list what is still missing or inconsistent in the draft, as the JSON
+object described in the system instruction. Suggest only; never rewrite the
+draft; never invent a fact.
+""".format(
+        role=role_upper,
+        blueprint="\n".join(blueprint),
+        summary=(case_summary or "(none)").strip(),
+        facts=(case_facts_brief or "(none)").strip(),
+        laws=(applicable_laws_brief or "(none)").strip(),
+        reported=reported_block,
+        cats=cats,
+        draft=(draft_markdown or "").strip(),
+    )

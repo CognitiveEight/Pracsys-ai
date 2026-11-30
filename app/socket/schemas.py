@@ -1232,6 +1232,46 @@ class DraftRefusal(BaseModel):
     comments: Optional[int] = None
 
 
+class DraftReviewSuggestion(BaseModel):
+    """SIM-230: one item of ``draftReview``: something still needed in the draft.
+
+    ``applyInstruction`` is sent back by the frontend as the next chat
+    message; the existing revision path applies it. Absent for a ``view``
+    collaborator. ``source`` is ``check`` (free check) or ``ai``.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str
+    category: Literal[
+        "placeholder", "missing_section", "missing_field", "citation", "totals",
+        "standard_part", "legal_requisite", "missing_fact", "annexure",
+        "consistency", "formatting",
+    ]
+    severity: Literal["high", "medium", "low"]
+    title: str = Field(..., max_length=120)
+    detail: str = Field(..., max_length=600)
+    location: Optional[str] = Field(default=None, max_length=120)
+    applyInstruction: Optional[str] = Field(default=None, max_length=400)
+    source: Literal["check", "ai"]
+
+
+class DraftReview(BaseModel):
+    """SIM-230 (additive): review of the draft version on ``draftDocument``.
+
+    ``status`` is ``complete`` when the AI review ran, ``partial`` when only
+    the free checks did. ``score`` (0-100) is computed in code from the
+    suggestions: 100 minus 15 per high, 7 per medium, 3 per low item.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: int
+    status: Literal["complete", "partial"]
+    score: int = Field(..., ge=0, le=100)
+    suggestions: List[DraftReviewSuggestion] = Field(default_factory=list)
+
+
 class Citation(BaseModel):
     """
     One source behind a chat answer, matching an inline ``[index]`` marker.
@@ -1313,6 +1353,9 @@ class AIResponsePayload(BaseModel):
     draftDocument: Optional[DraftDocumentPayload] = None
     # SIM-219: present instead of draftDocument when a revision was refused.
     draftRefusal: Optional[DraftRefusal] = None
+    # SIM-230 (additive): review of draftDocument's version. Absent when the
+    # feature is off, without draftDocument, and on a draftRefusal turn.
+    draftReview: Optional[DraftReview] = None
 
     class Config:
         populate_by_name = True

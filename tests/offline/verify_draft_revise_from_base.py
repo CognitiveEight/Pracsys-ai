@@ -19,6 +19,19 @@ Covers:
   5. legacy      — no baseDocumentUrl: nothing downloaded, no new fields
   6. ai_response — every emitted payload validates against AIResponsePayload
 
+SIM-230 (AI review suggestions after every draft):
+  7. review     — a delivered draft's ai_response carries draftReview for its
+                  version and validates against AIResponsePayload
+  8. refusal    — (in group 3) no draftReview and no review model call
+  9. view       — a `view` collaborator (cached roster) gets the review with no
+                  applyInstruction; the stored review keeps them
+ 10. apply      — sending a suggestion's applyInstruction back produces version
+                  N+1 with its own review
+ 11. fallback   — the model returns the error sentinel: status partial, free
+                  checks only, the draft still delivered
+ 12. disconnect — the socket reports not delivered: the payload, draftReview
+                  included, waits in _pending_ai_responses
+
 USAGE
     python tests/offline/verify_draft_revise_from_base.py
     python tests/offline/verify_draft_revise_from_base.py --list
@@ -40,6 +53,8 @@ from app.socket.schemas import AIResponsePayload, UserMessageRequestPayload  # n
 from app.processing.docx_generator import render_markdown_to_docx  # noqa: E402
 import app.processing.draft_revision_base as B  # noqa: E402
 from app.langgraph.drafting_agent import drafting_agent as DA  # noqa: E402
+from app.core.config import settings  # noqa: E402
+from app.workspace import participants as P  # noqa: E402
 
 _gc = importlib.import_module("app.ai.gemini_client")
 
@@ -48,6 +63,14 @@ EMITS = []
 MODEL_CALLS = []
 CHIP_CALLS = []
 DOWNLOADS = []
+REVIEW_CALLS = []
+# What the fake model returns for the review call (task="draft_review").
+REVIEW_RESPONSE = [json.dumps({"suggestions": [{
+    "category": "legal_requisite", "severity": "medium",
+    "title": "Fictional notice period not stated",
+    "detail": "The notice does not state the fictional statutory notice period.",
+    "applyInstruction": "Revise the draft to state the notice period in the demand.",
+}]})]
 
 WS = "ws_fictional_sim219"
 OWNER = "user_fictional_owner"
@@ -120,6 +143,10 @@ def _install(base_bytes):
         return None
 
     async def _router(prompt="", *_a, **_kw):
+        if _kw.get("task") == "draft_review":
+            MODEL_CALLS.append("review")
+            REVIEW_CALLS.append(prompt)
+            return REVIEW_RESPONSE[0]
         MODEL_CALLS.append("router")
         return json.dumps({"action": "revise_draft",
                            "params": {"revision_instruction": "Add a demand."},
@@ -149,6 +176,7 @@ def _install(base_bytes):
     MODEL_CALLS.clear()
     CHIP_CALLS.clear()
     DOWNLOADS.clear()
+    REVIEW_CALLS.clear()
 
 
 def _payload(**extra):
@@ -212,6 +240,8 @@ async def check_refusal():
     check("lawyer-facing message", "tracked changes or comments" in ((resp or {}).get("content") or ""))
     check("no model call", MODEL_CALLS == [], str(MODEL_CALLS))
     check("no chips call", CHIP_CALLS == [])
+    check("no draftReview (SIM-230)", "draftReview" not in (resp or {}))
+    check("no review model call (SIM-230)", REVIEW_CALLS == [])
     check("session draft untouched", SESSION.get("last_draft_markdown") == AI_MD)
     check("payload validates", _validates(resp))
 
@@ -239,6 +269,115 @@ async def check_legacy():
     check("payload validates", _validates(resp))
 
 
+async def check_review():
+    print("\n[7] SIM-230 review on a delivered draft")
+    _install(_docx())
+    resp = await _run(_payload())
+    doc = (resp or {}).get("draftDocument") or {}
+    review = (resp or {}).get("draftReview") or {}
+    check("draftReview present", bool(review))
+    check("review version is the draft's", review.get("version") == doc.get("version") == 5,
+          "{} {}".format(review.get("version"), doc.get("version")))
+    check("status complete", review.get("status") == "complete")
+    check("one review call", len(REVIEW_CALLS) == 1)
+    check("AI item carried with its action",
+          any(s.get("source") == "ai" and s.get("applyInstruction")
+              for s in review.get("suggestions") or []))
+    check("stored in the session", (SESSION.get("last_draft_review") or {}).get("version") == 5)
+    check("payload validates", _validates(resp))
+
+
+async def check_view():
+    print("\n[9] SIM-230 view collaborator")
+    _install(_docx())
+    viewer = "user_fictional_viewer"
+    hydrate = H.__dict__.get("_hydrate_workspace_caches")
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    H._hydrate_workspace_caches = _no_hydrate
+    # The cached roster, set directly so this suite persists nothing.
+    P._participants[WS] = {viewer: {"userId": viewer, "name": "", "permission": "view"}}
+    try:
+        await H.on_user_message_request({
+            "content": "Add a demand paragraph.", "chatType": "DRAFTING_ASSISTANT",
+            "workspaceId": WS, "userId": OWNER, "chatId": "chat_fictional_sim230_view",
+            "timestamp": "2026-11-30T10:00:00Z", "actionableId": "draft_session_fictional",
+            "askedBy": {"userId": viewer, "name": ""},
+        })
+    finally:
+        P.clear_participants(WS)
+        if hydrate is None:
+            H.__dict__.pop("_hydrate_workspace_caches", None)
+        else:
+            H._hydrate_workspace_caches = hydrate
+    out = [p for e, p in EMITS if e == "ai_response"]
+    resp = out[-1] if out else {}
+    suggestions = (resp.get("draftReview") or {}).get("suggestions") or []
+    check("review present for the viewer", bool(suggestions))
+    check("no applyInstruction for the viewer",
+          all("applyInstruction" not in s for s in suggestions))
+    stored = (SESSION.get("last_draft_review") or {}).get("suggestions") or []
+    check("stored review keeps its actions",
+          bool(stored) and all(s.get("applyInstruction") for s in stored))
+    check("payload validates", _validates(resp))
+
+
+async def check_apply():
+    print("\n[10] SIM-230 apply a suggestion")
+    _install(_docx())
+    first = await _run(_payload())
+    suggestion = next(s for s in first["draftReview"]["suggestions"] if s.get("applyInstruction"))
+    EMITS.clear()
+    second = await _run(_payload(content=suggestion["applyInstruction"]))
+    version = first["draftDocument"]["version"]
+    check("router routed it to a revision", MODEL_CALLS.count("router") == 2)
+    check("version N+1 delivered",
+          ((second or {}).get("draftDocument") or {}).get("version") == version + 1)
+    check("with its own review",
+          ((second or {}).get("draftReview") or {}).get("version") == version + 1)
+    check("payload validates", _validates(second))
+
+
+async def check_fallback():
+    print("\n[11] SIM-230 review model error")
+    _install(_docx())
+    saved = REVIEW_RESPONSE[0]
+    REVIEW_RESPONSE[0] = "Error generating response: fictional 503"
+    try:
+        resp = await _run(_payload())
+    finally:
+        REVIEW_RESPONSE[0] = saved
+    review = (resp or {}).get("draftReview") or {}
+    check("draft still delivered", bool((resp or {}).get("draftDocument")))
+    check("status partial", review.get("status") == "partial")
+    check("free checks only",
+          all(s.get("source") == "check" for s in review.get("suggestions") or []))
+    check("payload validates", _validates(resp))
+
+
+async def check_disconnect():
+    print("\n[12] SIM-230 undelivered reply")
+    _install(_docx())
+
+    class _DroppingSocket(_FakeSocket):
+        # Reports NOT delivered, as SocketClient does while disconnected.
+        async def emit_ai_response(self, payload):
+            EMITS.append(("ai_response", payload))
+            return False
+
+    H._socket_client = _DroppingSocket()
+    try:
+        await _run(_payload())
+    finally:
+        H._socket_client = _FakeSocket()
+    pending = H._pending_ai_responses.pop("chat_fictional_sim219", None) or {}
+    check("payload buffered for the reconnect", bool(pending))
+    check("buffered payload carries draftReview",
+          (pending.get("draftReview") or {}).get("version") == 5)
+
+
 def _validates(resp):
     if not resp:
         return False
@@ -256,11 +395,20 @@ CHECKS = [
     ("refusal", check_refusal),
     ("unreadable", check_unreadable),
     ("legacy", check_legacy),
+    ("review", check_review),
+    ("view", check_view),
+    ("apply", check_apply),
+    ("fallback", check_fallback),
+    ("disconnect", check_disconnect),
 ]
 
 
 async def main():
     H._socket_client = _FakeSocket()
+    # Pin the SIM-230 settings so a local .env cannot change the result.
+    settings.draft_review_enabled = True
+    settings.draft_review_ai_enabled = True
+    settings.draft_review_timeout_seconds = 5.0
     for _, fn in CHECKS:
         if asyncio.iscoroutinefunction(fn):
             await fn()

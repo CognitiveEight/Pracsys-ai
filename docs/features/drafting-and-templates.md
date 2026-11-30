@@ -45,7 +45,9 @@ template's own formatting.
 A Drafting Assistant panel with suggested drafts, each with its matching
 templates. A blueprint approval screen in the admin panel for each new global
 template. A drafting chat
-that asks questions, then shows the draft with a download link. See the lawyer
+that asks questions, then shows the draft with a download link and, under it,
+a readiness score and a short list of what is still needed (SIM-230), each
+with a one-click apply that produces the next version. See the lawyer
 app page in `other_side`.
 
 ## How it works
@@ -221,6 +223,43 @@ app page in `other_side`.
    - One `draft_docx_build status= reason= format= route= template= chars=
      placeholders=` line per build; never the title, text or link.
 
+### Review suggestions after every draft (SIM-230)
+
+Every draft delivered by `_render_and_attach` (first draft, suggested or
+blank draft, every chat revision) is reviewed by
+`app/langgraph/draft_review.py`, and the result goes out as
+`ai_response.draftReview` next to `draftDocument`:
+
+1. **Free checks** (no model call, at most one item each): unfilled
+   placeholders (labels only; `<check total>` markers are counted under
+   totals), required template fields with no value (asked with the
+   template's own question), template outline sections missing, decorative
+   citations in correspondence (the existing check, now shown), wrong table
+   totals, and, only without a template outline, the standard parts of the
+   draft's family (prayer, verification, signature block, date/place,
+   annexure index for a court filing; verification, deponent, date/place for
+   an affidavit; signature and date/place for a notice; execution with
+   witnesses for an agreement).
+2. **AI review**: one routed, metered call (`task="draft_review"`) that runs
+   alongside the Word export, bounded by `DRAFT_REVIEW_TIMEOUT_SECONDS`
+   (45 s). It lists missing legal requisites, facts in the case brief the
+   draft does not use, annexure gaps, inconsistencies and formatting, framed
+   for the workspace role under Indian law. Code drops unknown categories,
+   over-long text, repeats of a free check, a `missing_fact` whose quote is
+   not in the case brief, and anything past 8 items.
+3. **Score** = 100 minus 15 per high, 7 per medium, 3 per low item (code,
+   not the model). `status` is `complete` when the AI review returned,
+   `partial` otherwise (off, non-English draft, over 120,000 chars, timeout,
+   error, block, unparseable).
+
+Apply: the frontend sends a suggestion's `applyInstruction` back as the next
+message and the normal revision path makes version N+1 (with its own
+review). Translations and finalize re-exports get no review. Switches:
+`DRAFT_REVIEW_ENABLED` (field off), `DRAFT_REVIEW_AI_ENABLED` (free checks
+only, no model call). Log: one `draft_review suggestions= deterministic= ai=
+dropped= source= status= ai_status= score= ms=` line per delivered draft;
+never the draft or suggestion text.
+
 ## Rules and limits
 
 - The backend owns the template library. This service only caches it.
@@ -249,6 +288,7 @@ app page in `other_side`.
 | Latest version has open tracked changes or comments (including the AI's own suggested edits) | "…including any changes suggested by the AI. Accept or reject them in the editor, then ask again." | `draftRefusal: open_changes` with counts; no model call |
 | A tracked-changes revision rewrote most of the draft (SIM-220) | A clean new version, and one sentence saying why | Clean rebuild; `trackedChanges` absent; `reason=too_many_changes` |
 | Latest version's link expired or file unreadable | "I could not open the latest version…" | `draftRefusal: base_unreadable`; no model call |
+| Draft review times out, fails or is blocked (SIM-230) | The free-check suggestions only | `draftReview.status: partial`; the draft is delivered as usual |
 | Suggestion generation fails | Empty Drafting Assistant panel | Returns an empty list; never blocks case creation |
 | Blueprint profiling fails | No approval screen for that template | Per-template failure is logged and skipped |
 
@@ -266,6 +306,9 @@ app page in `other_side`.
   (SIM-216); `app/processing/draft_html.py` — editor HTML to draft Markdown.
 - `app/langgraph/drafting_agent.py` — suggest, ingest, profile, match,
   `handle_turn`, `_export_draft_docx`.
+- `app/langgraph/draft_review.py` — review after every draft (SIM-230);
+  prompt `DRAFT_REVIEW_INSTRUCTION` / `build_draft_review_prompt` in
+  `app/prompts/drafting.py`.
 - `app/langgraph/template_store.py` — in-memory template cache: lawyers' own
   libraries plus the Global Template Library (current version, admin drafts,
   older versions pinned by drafts).
@@ -292,7 +335,9 @@ Outbound:
 
 - Templates: process memory only, keyed by `(userId, templateId)`; global
   templates under a reserved owner, keyed by template id and version.
-- Draft sessions: the Qdrant workspace state cache (`drafting_session`).
+- Draft sessions: the Qdrant workspace state cache (`drafting_session`),
+  including the last review (`last_draft_review`, SIM-230), erased with the
+  workspace.
 - Template DOCX skeletons and generated drafts: cloud storage
   (`GCS_DOCX_BUCKET_NAME`, the same bucket the backend uses for
   `templates/`, `letterheads/`, `avatars/` and `audio/`). AI skeletons under
@@ -311,7 +356,12 @@ Outbound:
   copies at once. No draft title in object names. Only `safe_url()` forms are
   logged.
 - Drafting chat is not gated by sharing permission: a view-only collaborator
-  can run a drafting session. Drafting does not change case panels.
+  can run a drafting session. Drafting does not change case panels. A
+  view-only collaborator gets `draftReview` without any `applyInstruction`
+  (SIM-230).
+- The draft review sends the draft and the case brief to the model
+  unredacted, as the render does (tech lead decision, SIM-230); only counts
+  are logged.
 
 ### Tests that guard it
 
@@ -320,6 +370,10 @@ Outbound:
 - `tests/test_draft_html.py` (HTML to Markdown) and
   `tests/offline/verify_docx_build.py` (`draft_file_build_request`) cover
   the Word-file rebuild (SIM-216).
+- `tests/test_draft_review.py` and the SIM-230 groups of
+  `tests/offline/verify_draft_revise_from_base.py` cover the draft review:
+  each free check, the AI layer's validation and fallbacks, storage and
+  echo, the handler payload, view collaborators, apply and disconnect.
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.
@@ -349,3 +403,4 @@ Outbound:
 | 2026-10-29 | Global Template Library feed, versions, global profiling; per-lawyer template events removed | SIM-173 |
 | 2026-11-17 | `draft_docx_build_request`: Word file from stored draft text (Markdown or editor HTML) | SIM-216 |
 | 2026-11-17 | The lawyer's chosen court/letterhead format is applied to the draft's Word file | SIM-217 |
+| 2026-11-30 | Review suggestions and a readiness score after every draft (`ai_response.draftReview`) | SIM-230 |

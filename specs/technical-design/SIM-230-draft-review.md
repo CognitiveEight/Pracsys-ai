@@ -387,3 +387,25 @@ sizes via `chars()`.
 - `interactive_variables` read from the reloaded template, not the session.
 - Score computed in code, not by the model.
 - No new event, no new cache, no change to the chips.
+- Implementation notes (developer, 2026-11-30):
+  - **Blocked detection.** `gemini_client.generate` returns an empty string
+    for a content-filter block (`finish="blocked"` carries no text and no
+    sentinel), so an empty reply is recorded as `ai_status=blocked`. It is
+    never retried.
+  - **One call, no JSON repair.** The review calls `generate` with
+    `repair_json=False`: the facade's repair rounds are extra billed calls.
+    Unparseable output is `ai_status=invalid`.
+  - **Citation scope inside the review module.** `deterministic_findings`
+    receives the agent's `_unsupported_draft_citations` result, the document
+    class and `_CORRESPONDENCE_CITATION_BUDGET`, and applies the same scope
+    as the log line. The agent computes the list once and keeps its log line.
+  - **Non-English drafts** run only `placeholder` and `totals`
+    (`missing_field` included in the skip: its questions are the template's
+    English wording), as §3 says.
+  - **A free-check category returned by the model** (e.g. `placeholder`) is
+    dropped as a duplicate of the free check, counted in `dropped=`.
+  - **Failed or empty render** keeps the previous `last_draft_review`: the
+    session keeps the previous `draftDocument` too, and the echo rule pairs
+    them by version.
+  - `review_draft` returns no review (and nothing is stored) only if the
+    free checks themselves raise; logged at WARNING.

@@ -221,6 +221,32 @@ app page in `other_side`.
    - One `draft_docx_build status= reason= format= route= template= chars=
      placeholders=` line per build; never the title, text or link.
 
+10. **Compare two versions (SIM-229).** `draft_compare_request` compares
+    two saved versions of a draft and always answers
+    `draft_compare_response`: the versions aligned block by block, each
+    change highlighted word by word, counts, and an optional AI summary.
+    - Each side is a stored version by signed link (downloaded once, checked
+      against its `sha256`, read with `docx_to_draft_markdown`) or inline
+      Markdown / editor HTML. The normaliser is not run: both sides are
+      compared as written.
+    - The diff (`app/processing/draft_compare.py`) reuses the tracked-changes
+      parser, pairing and tokenizer (`app/processing/_md_diff.py`), so
+      renumbering and bold/italic are not changes, a figure is one word, and
+      a moved paragraph shows as deleted plus inserted.
+    - The summary is one metered model call over the changed blocks only
+      (route key `draft_compare_summary`, capped at
+      `DRAFT_COMPARE_SUMMARY_MAX_CHARS` and
+      `DRAFT_COMPARE_SUMMARY_TIMEOUT_SECONDS`). An item naming a figure or a
+      name absent from the block it cites is dropped. A failed summary never
+      loses the diff (`summaryStatus: failed`).
+      `DRAFT_COMPARE_SUMMARY_ENABLED=false` turns the call off.
+    - Idempotent on `requestId` (10-minute replay), capped by
+      `DRAFT_COMPARE_TIMEOUT_SECONDS` (120). A deleted case is refused and its
+      pending purge is not revoked. Stop does not cancel it.
+    - One `draft_compare status= error= side= … summary= model_called=
+      bytes= delivered= duration=` line per comparison; never draft text,
+      spans, summary text, links or digests.
+
 ## Rules and limits
 
 - The backend owns the template library. This service only caches it.
@@ -246,6 +272,9 @@ app page in `other_side`.
 | Draft storage bucket not configured (`GCS_DOCX_BUCKET_NAME`) | Draft shows, no Word download | Export returns nothing; Markdown still returned |
 | Word export fails | Draft shows, no Word download | Returns `draftDocument` without `downloadUrl`; the backend can ask again with `draft_file_build_request` |
 | Rebuild requested for a deleted case | Rebuild fails | `draft_file_build_response` `error` / `invalid_request`; the purge stays armed |
+| Comparison of a deleted case | Compare fails | `draft_compare_response` `error` / `invalid_request`; the purge stays armed |
+| Comparison summary fails or times out | Side-by-side view without a summary | `status: ok`, `summaryStatus: failed`; the diff is complete |
+| A version's link expired or its digest does not match | Compare fails for that version | `error` / `base_unreadable` or `digest_mismatch`, with `errorSide` |
 | Latest version has open tracked changes or comments (including the AI's own suggested edits) | "…including any changes suggested by the AI. Accept or reject them in the editor, then ask again." | `draftRefusal: open_changes` with counts; no model call |
 | A tracked-changes revision rewrote most of the draft (SIM-220) | A clean new version, and one sentence saying why | Clean rebuild; `trackedChanges` absent; `reason=too_many_changes` |
 | Latest version's link expired or file unreadable | "I could not open the latest version…" | `draftRefusal: base_unreadable`; no model call |
@@ -264,6 +293,10 @@ app page in `other_side`.
 - `app/socket/handlers/chat.py` — `_handle_drafting_assistant_message`.
 - `app/socket/handlers/draft_docx_build.py` — `on_draft_docx_build_request`
   (SIM-216); `app/processing/draft_html.py` — editor HTML to draft Markdown.
+- `app/socket/handlers/draft_compare.py` — `on_draft_compare_request`
+  (SIM-229); `app/processing/draft_compare.py` — the version diff and the
+  summary checks; `app/processing/_md_diff.py` — Markdown diff helpers
+  shared with tracked changes.
 - `app/langgraph/drafting_agent.py` — suggest, ingest, profile, match,
   `handle_turn`, `_export_draft_docx`.
 - `app/langgraph/template_store.py` — in-memory template cache: lawyers' own
@@ -280,12 +313,13 @@ app page in `other_side`.
 
 Inbound: `global_template_sync`, `global_template_sync_response`,
 `request_blueprint_proposal` (`scope: "global"`), `user_message_request`
-(drafting chat), `workspace_transferred`, `draft_file_build_request`.
+(drafting chat), `workspace_transferred`, `draft_file_build_request`,
+`draft_compare_request`.
 Outbound:
 `request_global_template_sync` (every connect),
 `template_blueprint_proposal`, `document_feature_response`
 (`drafting_assistant`), `ai_response` (with draft fields),
-`draft_file_build_response`. See
+`draft_file_build_response`, `draft_compare_response`. See
 [the socket contract](../contracts/backend-ai-socket-events.md).
 
 ### Data
@@ -320,6 +354,9 @@ Outbound:
 - `tests/test_draft_html.py` (HTML to Markdown) and
   `tests/offline/verify_docx_build.py` (`draft_file_build_request`) cover
   the Word-file rebuild (SIM-216).
+- `tests/test_draft_compare.py` (the diff, summary input and checks) and
+  `tests/offline/verify_draft_compare.py` (`draft_compare_request`) cover
+  version comparison (SIM-229).
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.

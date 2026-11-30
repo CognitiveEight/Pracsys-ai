@@ -502,3 +502,29 @@ conversion. `DRAFT_COMPARE_REPLAY_SECONDS` (600) is a module constant like
 - **Renumbering and formatting are not changes.** `_md_key` ignores
   enumerators and bold/italic. Otherwise one inserted clause would mark
   every following numbered paragraph as changed.
+
+### Recorded during implementation (developer, 2026-11-30)
+- **The run cap wraps reading and diffing; the summary gets what is left.**
+  Design 5 put the whole run under `asyncio.timeout(DRAFT_COMPARE_TIMEOUT_SECONDS)`.
+  A summary still running at that cap would then have turned a finished diff
+  into `timeout`, against "the summary failing never loses the diff". The
+  runner instead takes one deadline: reading both sides and `compare_markdown`
+  run under it (`timeout` past it), and the summary runs under
+  `min(DRAFT_COMPARE_SUMMARY_TIMEOUT_SECONDS, time left)`; a summary past that
+  is `summaryStatus: failed` with the diff intact. The answer still lands
+  within the run cap.
+- **A blocked summary.** The router returns `""` for a content-filter block
+  (not an error sentinel), so it reaches `validate_summary`, finds nothing
+  valid and becomes `failed`. Nothing is retried. Covered by
+  `tests/test_draft_compare.py::test_summary_blocked_not_retried` with the
+  router's scripted fake providers.
+- **One changed block bigger than the summary budget** is sent cut to fit,
+  marked `partial`, rather than leaving the summary with nothing to send.
+- **`blockType` of an `equal` block** is the right side's, as for `changed`
+  (the key ignores type, so a paragraph restyled as a heading with the same
+  text is `equal`).
+- **Open-change counts** are logged on their own line per side
+  (`draft_compare side= open_changes tracked= comments=`), not on the summary
+  line, which stays one per comparison.
+- **`html_to_markdown` runs in a worker thread** for an inline HTML side, like
+  every other parse in the run.

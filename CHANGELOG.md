@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SIM-229: compare two saved draft versions side by side.** **Socket
+  payload change: two NEW events**, `draft_compare_request` (backend → AI)
+  and `draft_compare_response` (AI → backend); no existing payload changes.
+  Each side is a stored version by signed link (`version`, `url`, `sha256`)
+  or inline Markdown / editor HTML. The answer aligns the versions block by
+  block with word-level highlight spans (`blocks`), counts (`stats`), and an
+  optional AI summary of the legally material changes (`summary`,
+  `summaryStatus`): one metered model call over the changed blocks only
+  (route key `draft_compare_summary`), validated so it cannot add a figure or
+  a name. The diff is deterministic and never depends on the summary. Always
+  answered, including errors (`invalid_request`, `base_unreadable`,
+  `digest_mismatch`, `too_large`, `timeout`, `compare_failed`, with
+  `errorSide`); idempotent on `requestId` (10-minute replay); a deleted case
+  is refused without revoking its purge; Stop does not cancel it. The
+  SIM-220 Markdown diff helpers move to `app/processing/_md_diff.py` with no
+  behaviour change. New optional env: `DRAFT_COMPARE_TIMEOUT_SECONDS` (120),
+  `DRAFT_COMPARE_MAX_CHARS` (500000), `DRAFT_COMPARE_MAX_RESPONSE_BYTES`
+  (900000), `DRAFT_COMPARE_SUMMARY_ENABLED` (true),
+  `DRAFT_COMPARE_SUMMARY_MAX_CHARS` (60000),
+  `DRAFT_COMPARE_SUMMARY_TIMEOUT_SECONDS` (60). Needs backend and frontend
+  sign-off on the contract before release.
+
 ### Fixed
 
 - **SIM-229: a template's "Page X of Y" footer counts the pages again.** A

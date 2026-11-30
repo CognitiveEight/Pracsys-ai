@@ -124,6 +124,12 @@ running totals `totalInputTokens` … `totalServicePrice` (same names with a
 | `template_sync_response` | `userId: str`, `requestId?: str`, `count?: int`, `templates: [TemplateSyncItem]`, `timestamp?: str` (`TemplateSyncResponsePayload`) | `requestId` correlates with our `request_template_sync` | `on_template_sync_response`, `handlers/template_sync.py` | Reply to `request_template_sync` |
 | `request_blueprint_proposal` | reads `userId`, `templateId`, `fileHash`, `fileUrl`, `timestamp` (comment in `backend_events.py`; no model) | none found | `on_request_blueprint_proposal`, `handlers/template_sync.py` | "Regenerate Extra Info". Replies with `template_blueprint_proposal` |
 
+SIM-229 adds a drafting event that is not template sync:
+
+| Event | Payload (source) | Idempotency | Handler | Notes |
+|---|---|---|---|---|
+| `draft_compare_request` | `requestId: str`, `workspaceId: str`, `userId: str`, `draftId: str`, `left: DraftCompareSide`, `right: DraftCompareSide`, `summarize?: bool` (default true), `timestamp?: str` (`DraftCompareRequestPayload`); `DraftCompareSide` = `version: int ≥ 0` plus exactly one of `url` + `sha256` or `content` (+ `format: "markdown" \| "html"`) | `requestId` per workspace (`_draft_compare_requests`): in flight swallowed, answered replayed 10 min | `on_draft_compare_request`, `handlers/draft_compare.py` | Always answered with `draft_compare_response`. Unscoped (Stop does not cancel or fence it). A purged / pending-purge case is refused, the purge is not revoked |
+
 `TemplateSyncItem`: `id: str`, `name: str`, `category: str`,
 `extension: str`, `previousName?`, `mimeType?: str`, `size?: int`,
 `fileHash?`, `fileUrl?`, `path?`, `kind?: str`, `formatting?: {page?: object,
@@ -148,6 +154,7 @@ delivery and never raises.
 | `applicable_law_relevance_response` | `workspaceId: str`, `userId: str`, `law: object`, `requestId?: str` (`handlers/law_relevance.py`) | `handlers/law_relevance.py` | Sent after a `document_feature_response` with `featureType: "applicable_law_relevance"` carrying the same body |
 | `case_law_document_response` | `workspaceId: str`, `userId: str`, `accepted: bool`, `requestId?: str`, `caseLaw?: {citation?, court?, summary?, referenceUrl?, referenceName?: str, relevance: "High" \| "Medium" \| "Low"}`, `rejectionReason?: str` (`CaseLawDocumentResponse`) | `handlers/case_laws.py` | Echoes `requestId` |
 | `analysis_docx_generate_response` | `requestId: str`, `workspaceId: str`, `success: bool`, `documentPayload: object \| null`, `error: str \| null`, `timestamp: str` (`process_analysis_docx_request`, `app/langgraph/output_filters.py`) | `handlers/docx_export.py` | Echoes `requestId` |
+| `draft_compare_response` | `requestId: str`, `workspaceId?`, `draftId?`, `status: "ok" \| "error"`, `errorCode?`, `errorSide?: "left" \| "right"`, `leftVersion?: int`, `rightVersion?: int`, `blocks?: [CompareBlock]`, `stats?: CompareStats`, `summaryStatus?`, `summary?: CompareSummary`, `metadata?: Usage metadata` (`DraftCompareResponsePayload`) | `handlers/draft_compare.py` | SIM-229. Echoes `requestId`; the answer is cached for replay to a re-send, not put in the panel delivery buffer |
 | `template_blueprint_proposal` | `userId: str`, `templateId: str`, `fileHash: str`, `status: str`, `draftCategory: str`, `blueprint: Blueprint + {quickAdd}`, `timestamp: str` (`build_blueprint_proposal`, `app/langgraph/drafting_agent.py`) | `handlers/template_sync.py` | The lawyer's approval comes back as `template_sync` with `action: "formatting_updated"` |
 | `request_template_sync` | `userId: str`, `requestId: str` (`handlers/template_sync.py`) | `handlers/template_sync.py` | Asks for the full template library; awaits `template_sync_response` with a timeout |
 | `ai_heartbeat_pong` | `aiTimestamp: str`, `status: "ok"`, `version: str`, `uptimeMs: int`, `requestId?: str`, `serverSentAt?: str` (`AIHeartbeatPongPayload`) | `client.py` | Echoes the ping's correlation fields |

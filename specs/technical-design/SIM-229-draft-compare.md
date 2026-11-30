@@ -1,7 +1,7 @@
 # SIM-229: Compare two draft versions side by side — technical design
 
 - **Requirements:** `specs/requirements/SIM-229-draft-compare.md`
-- **Status:** draft
+- **Status:** approved (tech lead, 2026-11-30)
 - **Approver:** tech lead
 - **Risk:** **needs-human-review**. It adds two socket events (a payload
   change) and a billed model call, and it handles case text that must stay
@@ -472,9 +472,8 @@ conversion. `DRAFT_COMPARE_REPLAY_SECONDS` (600) is a module constant like
    comparison failed. The AI's cap is 120 s.
 8. **`sha256` required:** the design requires it for a link side, as the
    ticket implies. The backend should confirm it always has the digest.
-9. **Purge rule:** `.claude/rules/socket-handlers.md` says any
-   workspace-scoped event revokes a pending purge. This design follows
-   SIM-216 instead and refuses. A human should confirm (see Decisions).
+9. ~~**Purge rule.**~~ Resolved 2026-11-30: the tech lead confirmed
+   refuse-and-do-not-revoke (see Decisions).
 
 ## Decisions
 - **No `cancel_pending_purge`; a deleted case is refused.**
@@ -483,8 +482,11 @@ conversion. `DRAFT_COMPARE_REPLAY_SECONDS` (600) is a module constant like
     have removed the version links.
   - Letting it revoke a purge could keep a deleted case's AI-held data
     alive, so it follows the SIM-216 decision.
-  - This deviates from the general rule in `.claude/rules/socket-handlers.md`
-    (open question 9).
+  - This deviates from the general rule in `.claude/rules/socket-handlers.md`.
+    Confirmed by the tech lead on 2026-11-30 (Risk & Backlogs R-28).
+- **Unredacted text to the model is accepted** (tech lead, 2026-11-30),
+  the same as the drafting render and translate calls. Only changed blocks
+  are sent, and nothing but sizes is logged (Risk & Backlogs R-27).
 - **Unscoped event.** A stop cancels a running update. A comparison is not
   part of one.
 - **`load_revision_base` is not reused as a whole.** It refuses open

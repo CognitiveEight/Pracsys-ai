@@ -46,7 +46,9 @@ A Drafting Assistant panel with suggested drafts, each with its matching
 templates. A blueprint approval screen in the admin panel for each new global
 template. A drafting chat
 that asks questions, then shows the draft with a download link and, under it,
-a readiness score and a short list of what is still needed (SIM-230), each
+a readiness score and a short list of what is still needed (SIM-230; with
+SIM-234 on, the same list is in the Word file as editor comments and the chat
+shows a one-line pointer to the editor instead), each
 with a one-click apply that produces the next version. See the lawyer
 app page in `other_side`.
 
@@ -260,6 +262,52 @@ only, no model call). Log: one `draft_review suggestions= deterministic= ai=
 dropped= source= status= ai_status= score= ms=` line per delivered draft;
 never the draft or suggestion text.
 
+### Review suggestions as comments in the editor (SIM-234)
+
+Behind `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED` (default **false**; turn it on in
+an environment only after the backend side below is live there), the review
+is also written into the delivered Word file as comments by
+`SimplerToday AI`, so ONLYOFFICE highlights the text each suggestion is about
+and lists them in its comments panel
+(`app/processing/docx_review_comments.py`, pure, lxml/zip level):
+
+- one comment per suggestion (`HIGH: <title>` then the detail; never the
+  `applyInstruction`), and one `HIGH: Unfilled placeholder` comment per
+  unfilled placeholder occurrence (`<Label>` and the blank forms, not
+  `<check total>` markers). The `placeholder` suggestion gets its own comment
+  only when no occurrence comment was placed. A safety limit of 500 comments
+  per file guards against a broken template (one count-only WARNING);
+- anchoring: AI items on an internal `anchor` quote the review model may
+  return (validated against the draft, popped before the review is stored or
+  emitted), then their `location` heading; `totals`, `citation` and
+  `missing_field` on their marker; anything else, or an anchor not found, on
+  the first body paragraph. Exact match first, then a normalised one; runs
+  are never split; markers never go inside `w:ins`/`w:del`;
+- ordering: the export waits for the review just before its upload
+  (`finalize_docx` hook), so the file is uploaded once, with its comments. A
+  self-check, or any failure, ships the file without comments;
+- `draftReview.inDocument: true` when the delivered file carries them; the
+  frontend then shows one line pointing to the editor instead of the card;
+- the AI's own comments are not open review state (tracked changes still
+  are, whatever their author), and they are stripped from the lawyer's file
+  before a tracked revision is written into it (`draft_revision_base`). The
+  same algorithm (`strip_ai_review_comments`) is the reference for the
+  backend's clean download; fictional fixtures in
+  `tests/fixtures/ai_review_comments/`.
+
+Translations, finalize re-exports and `draft_file_build_request` rebuilds get
+no comments. Logs: one `draft_review_comments outcome= placed= suggestions=
+placeholders= anchor_quote= anchor_location= anchor_marker= fallback=
+limit_hit= in_document= ms=` line per delivered draft with the flag on, and
+`draft_review_comments_strip removed= kept_replies= outcome=` per revision
+base; counts only.
+
+Backend (needed before the flag goes on): the open-changes scanner exempts
+only `w:comment` by exactly `SimplerToday AI`; that display name is reserved;
+a clean download built with the contract's "Removing AI review comments";
+`draftReview.inDocument` passed through its review sanitiser. Frontend: the
+one-line note and the clean-download action.
+
 ## Rules and limits
 
 - The backend owns the template library. This service only caches it.
@@ -289,6 +337,8 @@ never the draft or suggestion text.
 | A tracked-changes revision rewrote most of the draft (SIM-220) | A clean new version, and one sentence saying why | Clean rebuild; `trackedChanges` absent; `reason=too_many_changes` |
 | Latest version's link expired or file unreadable | "I could not open the latest version…" | `draftRefusal: base_unreadable`; no model call |
 | Draft review times out, fails or is blocked (SIM-230) | The free-check suggestions only | `draftReview.status: partial`; the draft is delivered as usual |
+| Review comments cannot be written into the file (SIM-234) | The file without comments, and the review card in chat | Original bytes uploaded; `inDocument` absent; `draft_review_comments outcome=verify_failed\|error` |
+| Lawyer replies in an AI comment thread, then asks for a revision (SIM-234) | "…tracked changes or comments that are still open…" | `draftRefusal: open_changes` counting the lawyer's comments; AI comments never count |
 | Suggestion generation fails | Empty Drafting Assistant panel | Returns an empty list; never blocks case creation |
 | Blueprint profiling fails | No approval screen for that template | Per-template failure is logged and skipped |
 
@@ -374,6 +424,13 @@ Outbound:
   `tests/offline/verify_draft_revise_from_base.py` cover the draft review:
   each free check, the AI layer's validation and fallbacks, storage and
   echo, the handler payload, view collaborators, apply and disconnect.
+- `tests/test_docx_review_comments.py`, the SIM-234 tests in
+  `tests/test_docx_review_state.py`, `tests/test_draft_review.py`,
+  `tests/test_draft_revise_from_base.py`, and the `comments*` groups of
+  `tests/offline/verify_draft_revise_from_base.py` cover the review comments:
+  anchoring, placeholders, the 500 limit, package parts, the self-check, the
+  open-changes rule, the strip and its reference fixtures, `inDocument`, the
+  single upload after the review, cancel, stop, disconnect and view.
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.
@@ -404,3 +461,4 @@ Outbound:
 | 2026-11-17 | `draft_docx_build_request`: Word file from stored draft text (Markdown or editor HTML) | SIM-216 |
 | 2026-11-17 | The lawyer's chosen court/letterhead format is applied to the draft's Word file | SIM-217 |
 | 2026-11-30 | Review suggestions and a readiness score after every draft (`ai_response.draftReview`) | SIM-230 |
+| 2026-12-03 | Review suggestions as Word comments in the delivered file (flag, default off); `draftReview.inDocument`; AI comments exempt from open changes and stripped on rewrite | SIM-234 |

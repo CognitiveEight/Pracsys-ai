@@ -34,7 +34,7 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -652,6 +652,36 @@ def _draft_review_enabled() -> bool:
     from app.core.config import settings as _settings
 
     return bool(getattr(_settings, "draft_review_enabled", True))
+
+
+def _review_comments_enabled() -> bool:
+    """SIM-234 switch: the review as Word comments in the delivered file."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_review_docx_comments_enabled", False))
+
+
+def _annotate_with_review(docx_bytes: bytes, review: Dict[str, Any], anchors: Dict[str, str]):
+    """Worker-thread body of the SIM-234 hook: the review's comment plan
+    written into ``docx_bytes``. Returns a ``CommentResult``; never raises."""
+    from app.processing.docx_review_comments import add_review_comments, review_comment_items
+
+    return add_review_comments(docx_bytes, review_comment_items(review, anchors))
+
+
+def _comments_outcome_code(result: Any) -> str:
+    """``applied|skipped|verify_failed|error`` for the summary line."""
+    from app.processing.docx_review_comments import REASON_ERROR, REASON_VERIFY
+
+    if result is None:
+        return "skipped"
+    if result.applied:
+        return "applied"
+    if result.reason == REASON_VERIFY:
+        return "verify_failed"
+    if result.reason == REASON_ERROR:
+        return "error"
+    return "skipped"
 
 
 def _review_for_document(
@@ -8267,8 +8297,14 @@ OUTPUT FORMAT:
         case_facts_brief: Optional[str] = None,
         gathered_facts: Optional[Dict[str, Any]] = None,
         lawyer_instructions: Optional[str] = None,
+        finalize_docx: Optional[Callable[[bytes], Awaitable[bytes]]] = None,
     ) -> Optional[str]:
         """Render the draft Markdown into a .docx, upload to GCS, return public URL.
+
+        SIM-234: ``finalize_docx`` (the review comments) is awaited on the
+        final bytes immediately before the upload, so the file is uploaded
+        once. It returns the bytes to upload and raises nothing but
+        ``asyncio.CancelledError``, which passes through.
 
         Two paths produce the DOCX, in priority order:
 
@@ -8317,6 +8353,8 @@ OUTPUT FORMAT:
             # a template draft keeps the template's page layout (SIM-226).
             # A failure ships the unformatted file.
             docx_bytes = await self._apply_chosen_format(docx_bytes, route=path_used)
+            if finalize_docx is not None and docx_bytes:
+                docx_bytes = await finalize_docx(docx_bytes)
 
             # SIM-211: filed under drafts/<workspaceId>/ (the workspace purge
             # deletes that prefix), no title in the object name, short link.
@@ -8758,8 +8796,12 @@ OUTPUT FORMAT:
         base_markdown: str,
         revised_markdown: str,
         workspace_id: str,
+        finalize_docx: Optional[Callable[[bytes], Awaitable[bytes]]] = None,
     ) -> Tuple[Optional[str], bool, str]:
         """Upload the lawyer's file with the revision as tracked changes.
+
+        SIM-234: ``finalize_docx`` runs on the tracked bytes just before the
+        upload (see :meth:`_export_draft_docx`).
 
         Returns ``(download_url, tracked_changes, reason)``. ``download_url``
         is None on every fallback (the caller then builds the clean file);
@@ -8790,7 +8832,10 @@ OUTPUT FORMAT:
                 )
                 reason = result.reason
                 if result.docx is not None:
-                    url = await asyncio.to_thread(upload_draft_docx, workspace_id, result.docx)
+                    data = result.docx
+                    if finalize_docx is not None:
+                        data = await finalize_docx(data)
+                    url = await asyncio.to_thread(upload_draft_docx, workspace_id, data)
         except asyncio.CancelledError:
             logger.warning("draft_tracked_changes cancelled")
             raise
@@ -9042,16 +9087,21 @@ OUTPUT FORMAT:
         # SIM-220: on a revision of the lawyer's own file, the file comes back
         # with the AI's edits as tracked changes. Any fallback builds the
         # clean file below, exactly as SIM-219 does.
-        async def _export() -> Tuple[Optional[str], bool, Optional[str]]:
+        async def _export(
+            finalize: Optional[Callable[[bytes], Awaitable[bytes]]] = None,
+        ) -> Tuple[Optional[str], bool, Optional[str]]:
             url: Optional[str] = None
             tracked = False
             reason: Optional[str] = None
+            # SIM-234: the review-comments hook, only when the flag is on.
+            hook = {"finalize_docx": finalize} if finalize is not None else {}
             if revision_base is not None:
                 url, tracked, reason = await self._export_tracked_revision(
                     base_docx=revision_base[0],
                     base_markdown=revision_base[1],
                     revised_markdown=markdown,
                     workspace_id=session_state.get("workspace_id") or "",
+                    **hook,
                 )
             elif mode == "revision" and _TURN_REVISION_BASE.get() is not None:
                 logger.info(
@@ -9073,6 +9123,7 @@ OUTPUT FORMAT:
                     case_facts_brief=case_facts,
                     gathered_facts=gathered,
                     lawyer_instructions=lawyer_instructions,
+                    **hook,
                 )
             return url, tracked, reason
 
@@ -9090,36 +9141,106 @@ OUTPUT FORMAT:
 
         # SIM-230: the review runs alongside the export, both awaited by this
         # turn (no detached task), so a cancelled turn cancels both.
+        # SIM-234: with the comments flag on, the export waits for the review
+        # just before its upload (``_annotate``), so the file is uploaded once,
+        # with the review's comments in it.
         review: Optional[Dict[str, Any]] = None
+        comments_on = False
+        comments_state: Dict[str, Any] = {}
         if _draft_review_enabled():
-            from app.langgraph.draft_review import review_draft
+            from app.langgraph.draft_review import pop_comment_anchors, review_draft
+
+            comments_on = _review_comments_enabled()
+            loop = asyncio.get_running_loop()
+            review_ready: asyncio.Future = loop.create_future()
+
+            async def _review() -> Optional[Dict[str, Any]]:
+                ready: Tuple[Optional[Dict[str, Any]], Dict[str, str]] = (None, {})
+                try:
+                    r = await review_draft(
+                        markdown=markdown,
+                        version=new_version,
+                        role=role,
+                        draft_title=draft_title,
+                        document_type=template_document_type,
+                        document_class=document_class,
+                        structure_outline=session_state.get("structure_outline") or [],
+                        interactive_variables=(tpl or {}).get("interactive_variables") or [],
+                        gathered_facts=gathered if isinstance(gathered, dict) else {},
+                        is_filled=self._is_filled_value,
+                        unsupported_citations=stray,
+                        citation_budget=_CORRESPONDENCE_CITATION_BUDGET,
+                        template_tone=template_tone,
+                        filing_context=filing_context,
+                        guardrail_level=guardrail_level,
+                        case_summary=case_summary,
+                        case_facts_brief=case_facts,
+                        applicable_laws_brief=case_context.get("applicable_laws_brief") or "",
+                        draft_language=session_state.get("draft_language"),
+                    )
+                    # Anchors are internal: removed before anything stores
+                    # or emits the review, whether or not the flag is on.
+                    ready = (r, pop_comment_anchors(r) if r else {})
+                    return r
+                except asyncio.CancelledError:
+                    if not review_ready.done():
+                        review_ready.cancel()
+                    raise
+                finally:
+                    if not review_ready.done():
+                        review_ready.set_result(ready)
+
+            async def _annotate(docx: bytes) -> bytes:
+                # Awaited once; a tracked-path fallback calls the hook again
+                # on the bytes actually uploaded and does not wait again.
+                r, anchors = await review_ready
+                if not r:
+                    comments_state.update(result=None, ms=0)
+                    return docx
+                started = loop.time()
+                try:
+                    res = await asyncio.to_thread(_annotate_with_review, docx, r, anchors)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("draft_review_comments hook failed: {}", type(exc).__name__)
+                    res = None
+                # Last call wins: it describes the file that was uploaded.
+                comments_state.update(
+                    result=res, ms=int((loop.time() - started) * 1000), failed=res is None,
+                )
+                return res.docx if res is not None else docx
 
             (download_url, tracked_changes, tracked_reason), review = await asyncio.gather(
-                _export(),
-                review_draft(
-                    markdown=markdown,
-                    version=new_version,
-                    role=role,
-                    draft_title=draft_title,
-                    document_type=template_document_type,
-                    document_class=document_class,
-                    structure_outline=session_state.get("structure_outline") or [],
-                    interactive_variables=(tpl or {}).get("interactive_variables") or [],
-                    gathered_facts=gathered if isinstance(gathered, dict) else {},
-                    is_filled=self._is_filled_value,
-                    unsupported_citations=stray,
-                    citation_budget=_CORRESPONDENCE_CITATION_BUDGET,
-                    template_tone=template_tone,
-                    filing_context=filing_context,
-                    guardrail_level=guardrail_level,
-                    case_summary=case_summary,
-                    case_facts_brief=case_facts,
-                    applicable_laws_brief=case_context.get("applicable_laws_brief") or "",
-                    draft_language=session_state.get("draft_language"),
-                ),
+                _export(_annotate if comments_on else None),
+                _review(),
             )
         else:
             download_url, tracked_changes, tracked_reason = await _export()
+        if comments_on:
+            res = comments_state.get("result")
+            in_document = bool(
+                review is not None and download_url and res is not None
+                and res.applied and res.placed >= 1
+            )
+            if in_document:
+                review["inDocument"] = True
+            logger.info(
+                "draft_review_comments outcome={} placed={} suggestions={} placeholders={} "
+                "anchor_quote={} anchor_location={} anchor_marker={} fallback={} "
+                "limit_hit={} in_document={} ms={}",
+                "error" if comments_state.get("failed") else _comments_outcome_code(res),
+                res.placed if res is not None else 0,
+                res.suggestions if res is not None else 0,
+                res.placeholders if res is not None else 0,
+                res.anchor_quote if res is not None else 0,
+                res.anchor_location if res is not None else 0,
+                res.anchor_marker if res is not None else 0,
+                res.fallback if res is not None else 0,
+                "yes" if res is not None and res.limit_hit else "no",
+                "yes" if in_document else "no",
+                comments_state.get("ms", 0),
+            )
 
         draft_document = {
             "title": draft_title,

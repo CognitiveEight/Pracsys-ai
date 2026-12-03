@@ -44,7 +44,12 @@ from app.processing.draft_layouts import (
     LAYOUT_NOTICE,
     infer_layout,
 )
-from app.processing.draft_markdown import PLACEHOLDER_RE, is_placeholder
+from app.processing.draft_markdown import (
+    BLANK_FORMS,
+    PLACEHOLDER_RE,
+    TOTAL_MARKER_RE,
+    is_placeholder,
+)
 from app.prompts.drafting import (
     DOC_CLASS_CORRESPONDENCE,
     DRAFT_REVIEW_INSTRUCTION,
@@ -70,6 +75,8 @@ TITLE_MAX = 120
 DETAIL_MAX = 600
 LOCATION_MAX = 120
 APPLY_MAX = 400
+# SIM-234: the optional internal anchor quote of an AI item. Never emitted.
+ANCHOR_MAX = 160
 
 AI_STATUS_OK = "ok"
 AI_STATUS_DISABLED = "disabled"
@@ -79,15 +86,9 @@ AI_STATUS_ERROR = "error"
 AI_STATUS_BLOCKED = "blocked"
 AI_STATUS_INVALID = "invalid"
 
-_TOTAL_MARKER_RE = re.compile(r"<check total:[^<>\n]*>", re.IGNORECASE)
-# Blank forms the ``<Label>`` pattern does not cover (subset of the agent's
-# residual-placeholder scan): {{handlebars}}, ____, XXXX, "(to be filled)".
-_BLANK_FORMS = (
-    ("{{…}}", re.compile(r"\{\{[^{}\n]{1,80}\}\}")),
-    ("____", re.compile(r"_{3,}")),
-    ("XXXX", re.compile(r"X{4,}", re.IGNORECASE)),
-    ("(to be filled)", re.compile(r"\(\s*to be filled[^)]*\)", re.IGNORECASE)),
-)
+# One definition, shared with the Word comments (SIM-234): draft_markdown.
+_TOTAL_MARKER_RE = TOTAL_MARKER_RE
+_BLANK_FORMS = BLANK_FORMS
 
 # Standard parts per document family, used only without a template outline
 # (a lawyer's template wins over conventional defaults, as in draft_layouts).
@@ -246,6 +247,68 @@ def _section_present(section: str, heading_tokens: List[set]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _missing_variables(
+    interactive_variables: Optional[List[Any]],
+    gathered_facts: Optional[Dict[str, Any]],
+    filled: Callable[[Any], bool],
+) -> List[Dict[str, Any]]:
+    """Required template variables with no gathered value."""
+    filled_keys = {_norm_key(k) for k, v in (gathered_facts or {}).items() if filled(v)}
+    missing: List[Dict[str, Any]] = []
+    for var in interactive_variables or []:
+        if not isinstance(var, dict) or not var.get("required", True):
+            continue
+        vid, vlabel = _norm_key(var.get("id")), _norm_key(var.get("label"))
+        if not (vid or vlabel):
+            continue
+        if (vid and vid in filled_keys) or (vlabel and vlabel in filled_keys):
+            continue
+        missing.append(var)
+    return missing
+
+
+def _variable_keys(variables: List[Dict[str, Any]]) -> set:
+    keys = set()
+    for var in variables:
+        keys.update(k for k in (_norm_key(var.get("id")), _norm_key(var.get("label"))) if k)
+    return keys
+
+
+def check_anchors(
+    markdown: str,
+    *,
+    findings: List[Dict[str, Any]],
+    interactive_variables: Optional[List[Any]] = None,
+    gathered_facts: Optional[Dict[str, Any]] = None,
+    is_filled: Optional[Callable[[Any], bool]] = None,
+    unsupported_citations: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """SIM-234: the internal anchor text of each free-check item, by category.
+
+    ``totals``: the first ``<check total: ...>`` marker; ``citation``: the
+    first flagged citation; ``missing_field``: the first ``<Label>`` whose
+    label matches a missing variable. Other categories anchor on the first
+    paragraph (no entry). Never emitted or stored.
+    """
+    markdown = markdown or ""
+    present = {f.get("category") for f in findings}
+    out: Dict[str, str] = {}
+    if "totals" in present:
+        m = TOTAL_MARKER_RE.search(markdown)
+        if m:
+            out["totals"] = m.group(0)
+    if "citation" in present and unsupported_citations:
+        out["citation"] = str(unsupported_citations[0])
+    if "missing_field" in present:
+        filled = is_filled or (lambda v: bool(str(v or "").strip()))
+        keys = _variable_keys(_missing_variables(interactive_variables, gathered_facts, filled))
+        for m in PLACEHOLDER_RE.finditer(markdown):
+            if is_placeholder(m.group(1)) and _norm_key(m.group(1)) in keys:
+                out["missing_field"] = m.group(0)
+                break
+    return out
+
+
 def deterministic_findings(
     markdown: str,
     *,
@@ -292,25 +355,12 @@ def deterministic_findings(
 
     # -- required template fields with no value (English only: the questions
     #    are the template's English wording)
-    missing_vars: List[Dict[str, Any]] = []
-    if english:
-        filled_keys = {
-            _norm_key(k) for k, v in (gathered_facts or {}).items() if filled(v)
-        }
-        for var in interactive_variables or []:
-            if not isinstance(var, dict) or not var.get("required", True):
-                continue
-            vid, vlabel = _norm_key(var.get("id")), _norm_key(var.get("label"))
-            if not (vid or vlabel):
-                continue
-            if (vid and vid in filled_keys) or (vlabel and vlabel in filled_keys):
-                continue
-            missing_vars.append(var)
+    missing_vars = (
+        _missing_variables(interactive_variables, gathered_facts, filled) if english else []
+    )
     # A variable whose label is also an unfilled placeholder is reported once,
     # under missing_field.
-    var_keys = set()
-    for var in missing_vars:
-        var_keys.update(k for k in (_norm_key(var.get("id")), _norm_key(var.get("label"))) if k)
+    var_keys = _variable_keys(missing_vars)
     labels = [lb for lb in labels if _norm_key(lb) not in var_keys]
 
     if labels or blanks:
@@ -430,6 +480,7 @@ DRAFT_REVIEW_RESPONSE_SCHEMA: Dict[str, Any] = {
                     "location": {"type": "string"},
                     "applyInstruction": {"type": "string"},
                     "evidence": {"type": "string"},
+                    "anchor": {"type": "string"},
                 },
                 "required": ["category", "severity", "title", "detail", "applyInstruction"],
             },
@@ -483,8 +534,15 @@ def validate_ai_items(
     findings: List[Dict[str, Any]],
     case_summary: str,
     case_facts_brief: str,
+    draft_markdown: str = "",
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Keep the model items that pass every rule; ``(kept, dropped)``.
+
+    SIM-234: an item's optional ``anchor`` (a short exact phrase of the
+    draft) is kept only when it is at most :data:`ANCHOR_MAX` chars and its
+    normalised form occurs in the normalised draft; otherwise the anchor is
+    dropped and the item kept. It is internal: :func:`pop_comment_anchors`
+    removes it before the review is stored or emitted.
 
     Dropped: not an object; unknown category/severity; empty or over-length
     title/detail/applyInstruction/location; a ``missing_fact`` (or any item
@@ -492,7 +550,10 @@ def validate_ai_items(
     a duplicate of a free-check item (same category family or location) or of
     an earlier item's title; anything past :data:`MAX_AI_ITEMS`.
     """
+    from app.processing.docx_review_comments import normalise_anchor
+
     grounding = _norm_text("{}\n{}".format(case_summary or "", case_facts_brief or ""))
+    draft_norm: Optional[str] = None
     check_families = {_family(f["category"]) for f in findings}
     check_locations = {_norm_text(f.get("location")) for f in findings if f.get("location")}
     seen_titles = {_norm_text(f["title"]) for f in findings}
@@ -535,10 +596,18 @@ def validate_ai_items(
             dropped += 1
             continue
         seen_titles.add(_norm_text(title))
-        kept.append(_item(
+        item = _item(
             category, severity, title, detail, apply_instruction,
             source="ai", location=location or None,
-        ))
+        )
+        anchor = " ".join(str(raw.get("anchor") or "").split())
+        if anchor and len(anchor) <= ANCHOR_MAX:
+            if draft_norm is None:
+                draft_norm = normalise_anchor(draft_markdown)
+            want = normalise_anchor(anchor)
+            if want and want in draft_norm:
+                item["anchor"] = anchor
+        kept.append(item)
     return kept, dropped
 
 
@@ -605,6 +674,7 @@ async def ai_review(
         return [], AI_STATUS_INVALID, 0
     kept, dropped = validate_ai_items(
         parsed, findings=findings, case_summary=case_summary, case_facts_brief=case_facts_brief,
+        draft_markdown=markdown,
     )
     return kept, AI_STATUS_OK, dropped
 
@@ -644,10 +714,29 @@ def build_review(
     }
 
 
+def pop_comment_anchors(review: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Remove every internal ``anchor`` from ``review`` in place (SIM-234).
+
+    Returns ``{suggestion id: anchor}`` for the Word comments. Called on every
+    review before it is stored or emitted, so an anchor never reaches the
+    session, the payload or the backend.
+    """
+    out: Dict[str, str] = {}
+    if not isinstance(review, dict):
+        return out
+    for s in review.get("suggestions") or []:
+        if isinstance(s, dict) and "anchor" in s:
+            anchor = s.pop("anchor")
+            if anchor:
+                out[str(s.get("id") or "")] = str(anchor)
+    return out
+
+
 def strip_apply_instructions(review: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """A copy of ``review`` without any ``applyInstruction`` (view collaborators).
 
     The stored review is not changed, so the owner still gets the actions.
+    Top-level keys, ``inDocument`` included (SIM-234), are kept.
     """
     if not isinstance(review, dict):
         return review
@@ -733,6 +822,23 @@ async def review_draft(
     review = build_review(
         version=version, findings=findings, ai_items=ai_items, ai_status=ai_status,
     )
+    # SIM-234: internal anchors of the free-check items, for the Word
+    # comments; popped with the AI anchors before anything stores the review.
+    try:
+        by_category = check_anchors(
+            markdown,
+            findings=findings,
+            interactive_variables=interactive_variables,
+            gathered_facts=gathered_facts,
+            is_filled=is_filled,
+            unsupported_citations=unsupported_citations,
+        )
+    except Exception as exc:
+        logger.warning("draft_review check anchors failed: {}", type(exc).__name__)
+        by_category = {}
+    for s in review["suggestions"]:
+        if s.get("source") == "check" and s.get("category") in by_category:
+            s["anchor"] = by_category[s["category"]]
     logger.info(
         "draft_review suggestions={} deterministic={} ai={} dropped={} source={} status={} "
         "ai_status={} score={} ms={}",

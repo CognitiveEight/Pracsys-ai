@@ -416,7 +416,8 @@ class Settings(BaseSettings):
     draft_base_download_timeout_seconds: float = 30.0
     draft_base_max_bytes: int = 25 * 1024 * 1024
     # SIM-220: return a revision as the lawyer's own file with the AI's edits
-    # written as Word tracked changes (author "SimplerToday AI"). Off: the
+    # written as Word tracked changes (author "SimplerToday AI", the shared
+    # contract name AI_AUTHOR in docx_review_state; SIM-234). Off: the
     # SIM-219 clean rebuild. A revision that changes more than the ratio of
     # the base's blocks (changed or removed / all) comes as a clean file.
     draft_revisions_as_tracked_changes: bool = False
@@ -429,6 +430,12 @@ class Settings(BaseSettings):
     draft_review_enabled: bool = True
     draft_review_ai_enabled: bool = True
     draft_review_timeout_seconds: float = 45.0
+    # SIM-234: write the review into the delivered .docx as Word comments by
+    # "SimplerToday AI" (one per suggestion, one per unfilled placeholder;
+    # draftReview.inDocument=true when placed). The file is uploaded once,
+    # after the review. Keep false until the backend's open-changes scanner
+    # exempts AI comments in that environment, or every revision is refused.
+    draft_review_docx_comments_enabled: bool = False
     chirp_region: str = "us"  # Speech-to-Text V2 regional endpoint (us / eu / asia)
     audio_languages: str = (
         "en-IN,hi-IN"  # Comma-separated language codes (Chirp 3 diarization-supported)

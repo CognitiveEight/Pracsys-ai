@@ -1262,6 +1262,11 @@ class DraftReview(BaseModel):
     ``status`` is ``complete`` when the AI review ran, ``partial`` when only
     the free checks did. ``score`` (0-100) is computed in code from the
     suggestions: 100 minus 15 per high, 7 per medium, 3 per low item.
+
+    ``inDocument`` (SIM-234, additive): ``true`` only when the Word file
+    behind ``draftDocument.downloadUrl`` carries these suggestions as
+    comments by "SimplerToday AI"; absent otherwise. The frontend then shows
+    a one-line pointer to the editor instead of the card.
     """
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -1270,6 +1275,7 @@ class DraftReview(BaseModel):
     status: Literal["complete", "partial"]
     score: int = Field(..., ge=0, le=100)
     suggestions: List[DraftReviewSuggestion] = Field(default_factory=list)
+    inDocument: Optional[bool] = None
 
 
 class Citation(BaseModel):

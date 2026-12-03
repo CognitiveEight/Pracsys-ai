@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SIM-234: draft review suggestions as comments in the editor.** Behind
+  the new flag `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED` (**default false**), every
+  draft delivered with a SIM-230 review carries that review in its Word file
+  as comments by `SimplerToday AI`: one per suggestion (`HIGH: <title>`, then
+  the detail; never the `applyInstruction`) on the text it is about, and one
+  per unfilled placeholder occurrence. Anchors come from an optional internal
+  `anchor` quote the existing `draft_review` call may now return (validated
+  against the draft, never stored or emitted), the item's heading, or the
+  free check's own marker; otherwise the first body paragraph. A safety limit
+  of 500 comments per file logs one count-only warning. The export now waits
+  for the review just before its upload, so the file is uploaded once, after
+  the review (at most one upload time added to the turn; no new model call,
+  no new storage). Any failure ships the file without comments. Translations,
+  finalize re-exports and rebuilds get none.
+  **Socket payload change (additive):** `ai_response.draftReview.inDocument`
+  (`true` only when the delivered file carries the comments). **Meaning
+  changes:** the file behind `draftDocument.downloadUrl` now carries comments;
+  `draftRefusal.comments` counts non-AI comments only; the shared
+  **"open changes" contract** exempts a `w:comment` whose author is exactly
+  `SimplerToday AI` (the same name SIM-220 tracked changes use, now one
+  constant, `AI_AUTHOR`), while every other comment, a lawyer's reply in an
+  AI thread included, and every tracked change, the AI's own included, still
+  blocks a revision. The AI strips its own comments from the lawyer's file
+  before writing a tracked revision into it (lawyer replies kept and
+  re-anchored; tracked changes never touched). The same algorithm is the
+  reference for the backend's clean download: new contract section
+  "Removing AI review comments" and fictional fixtures in
+  `tests/fixtures/ai_review_comments/`. **Deploy order:** the backend must
+  first, in each environment, exempt AI comments in `scanOpenChanges`,
+  reserve the display name `SimplerToday AI`, offer the clean download and
+  pass `draftReview.inDocument` through `draft-review.util.ts`; only then set
+  the flag, or every revision of an AI draft is refused as open changes. The
+  frontend needs the one-line "N review suggestions are in the document —
+  Open Editor" note and the clean-download action. `make e2e` and the manual
+  ONLYOFFICE checks (AC-37 to AC-43) are required before the flag goes on.
+
 - **SIM-230: the Drafting Assistant reviews every draft and says what is
   still needed.** After each delivered draft or revision the lawyer gets a
   readiness score (0-100) and a short, prioritised list of suggestions: free

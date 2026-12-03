@@ -13,8 +13,17 @@ both sides use it:
 - tracked-change elements: ``w:ins w:del w:moveFrom w:moveTo w:rPrChange
   w:pPrChange w:sectPrChange w:tblPrChange w:trPrChange w:tcPrChange
   w:tblGridChange w:cellIns w:cellDel``;
-- comments: every ``w:comment`` in ``word/comments.xml`` (a resolved comment
+- comments: every ``w:comment`` in ``word/comments.xml`` EXCEPT one whose
+  ``w:author``, trimmed, equals :data:`AI_AUTHOR` exactly (case-sensitive):
+  that is a review comment the AI wrote itself (SIM-234), counted in
+  ``ai_comments`` and never open review state. Every other comment counts,
+  including a lawyer's reply in an AI comment thread (a reply is its own
+  ``w:comment`` with the lawyer's author) and a resolved lawyer comment (it
   still counts until ONLYOFFICE's marking of resolved comments is tested).
+
+Tracked changes are counted by element tag whatever their author, so the AI's
+own SIM-220 ``w:ins``/``w:del`` by :data:`AI_AUTHOR` still block a revision:
+the comment exemption never looks at tracked-change elements.
 
 Pure: bytes in, counts out. No I/O, no logging of content. The XML is parsed
 namespace-aware with a hardened parser (no entities, no network), and the
@@ -35,6 +44,13 @@ from lxml import etree
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
+# The one name the AI writes into Word files: SIM-220 tracked changes and
+# SIM-234 review comments. Part of the backend <-> AI contract (the backend
+# reserves it as a display name), so it must never change. No personal data.
+AI_AUTHOR = "SimplerToday AI"
+# Written on AI comments; not part of the identification rule.
+AI_INITIALS = "AI"
+
 TRACKED_CHANGE_ELEMENTS = frozenset(
     f"{{{W_NS}}}{name}"
     for name in (
@@ -54,6 +70,7 @@ TRACKED_CHANGE_ELEMENTS = frozenset(
     )
 )
 COMMENT_ELEMENT = f"{{{W_NS}}}comment"
+COMMENT_AUTHOR_ATTR = f"{{{W_NS}}}author"
 
 DOCUMENT_PART = "word/document.xml"
 COMMENTS_PART = "word/comments.xml"
@@ -71,12 +88,19 @@ class ReviewState:
 
     readable: bool
     tracked_changes: int = 0
-    comments: int = 0
+    comments: int = 0  # non-AI comments only (SIM-234)
+    ai_comments: int = 0  # comments by AI_AUTHOR: never open review state
     reason: Optional[str] = None  # why unreadable; a fixed code, never content
 
     @property
     def has_open_changes(self) -> bool:
         return self.readable and (self.tracked_changes > 0 or self.comments > 0)
+
+
+def is_ai_comment(comment_el) -> bool:
+    """True for a ``w:comment`` the AI wrote: author, trimmed, exactly
+    :data:`AI_AUTHOR`. A near miss (other case, extra text) is a lawyer's."""
+    return (comment_el.get(COMMENT_AUTHOR_ATTR) or "").strip() == AI_AUTHOR
 
 
 class _TooLarge(Exception):
@@ -138,6 +162,7 @@ def scan_review_state(
         budget = max_uncompressed_bytes
         tracked = 0
         comments = 0
+        ai_comments = 0
         try:
             for name in change_parts:
                 data = _read_capped(zf, infos[name], budget)
@@ -148,7 +173,11 @@ def scan_review_state(
                 data = _read_capped(zf, infos[COMMENTS_PART], budget)
                 budget -= len(data)
                 root = etree.fromstring(data, _parser())
-                comments = sum(1 for _ in root.iter(COMMENT_ELEMENT))
+                for el in root.iter(COMMENT_ELEMENT):
+                    if is_ai_comment(el):
+                        ai_comments += 1
+                    else:
+                        comments += 1
         except _TooLarge:
             return ReviewState(readable=False, reason="too_large")
         except etree.XMLSyntaxError:
@@ -157,4 +186,6 @@ def scan_review_state(
             # Corrupt member, encrypted entry, truncated stream.
             return ReviewState(readable=False, reason="corrupt")
 
-    return ReviewState(readable=True, tracked_changes=tracked, comments=comments)
+    return ReviewState(
+        readable=True, tracked_changes=tracked, comments=comments, ai_comments=ai_comments
+    )

@@ -213,3 +213,90 @@ def test_size_cap_is_configurable():
 
 def test_empty_bytes_are_unreadable():
     assert not scan_review_state(b"").readable
+
+
+# ---------------------------------------------------------------- SIM-234
+
+
+def _with_comments(data: bytes, comments, extended=None) -> bytes:
+    """``comments``: (id, author, paraId); ``extended``: (paraId, parent, done)."""
+    parts = _parts(data)
+    w14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+    w15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+    body = "".join(
+        f'<w:comment w:id="{cid}" w:author="{author}">'
+        f'<w:p w14:paraId="{pid}"><w:r><w:t>Fictional note</w:t></w:r></w:p></w:comment>'
+        for cid, author, pid in comments
+    )
+    parts["word/comments.xml"] = (
+        f'<w:comments xmlns:w="{W}" xmlns:w14="{w14}">{body}</w:comments>'
+    ).encode("utf-8")
+    if extended:
+        ex = "".join(
+            f'<w15:commentEx w15:paraId="{p}"'
+            + (f' w15:paraIdParent="{parent}"' if parent else "")
+            + f' w15:done="{done}"/>'
+            for p, parent, done in extended
+        )
+        parts["word/commentsExtended.xml"] = (
+            f'<w15:commentsEx xmlns:w15="{w15}">{ex}</w15:commentsEx>'
+        ).encode("utf-8")
+    return _rezip(parts)
+
+
+AI = "SimplerToday AI"
+
+
+def test_ai_comments_not_open():  # AC-18
+    data = _with_comments(
+        _base_docx(),
+        [(1, AI, "00000001"), (2, AI, "00000002"), (3, f"  {AI} ", "00000003")],
+        [("00000001", None, 0), ("00000002", None, 1), ("00000003", None, 0)],
+    )
+    state = scan_review_state(data)
+    assert state.readable
+    assert (state.ai_comments, state.comments) == (3, 0)
+    assert not state.has_open_changes
+
+
+def test_lawyer_comment_still_open():  # AC-19
+    data = _with_comments(_base_docx(), [(1, AI, "00000001"), (2, "Fictional Lawyer", "00000002")])
+    state = scan_review_state(data)
+    assert (state.ai_comments, state.comments) == (1, 1)
+    assert state.has_open_changes
+
+
+def test_reply_and_near_miss_author_open():  # AC-20
+    data = _with_comments(
+        _base_docx(),
+        [(1, AI, "00000001"), (2, "Fictional Lawyer", "00000002"),
+         (3, "simplertoday ai", "00000003"), (4, "SimplerToday AI (edited)", "00000004")],
+        [("00000001", None, 0), ("00000002", "00000001", 0)],
+    )
+    state = scan_review_state(data)
+    assert (state.ai_comments, state.comments) == (1, 3)
+    assert state.has_open_changes
+
+
+def test_resolved_lawyer_comment_still_open():  # AC-21
+    data = _with_comments(
+        _base_docx(), [(1, "Fictional Lawyer", "00000001")], [("00000001", None, 1)]
+    )
+    state = scan_review_state(data)
+    assert state.comments == 1 and state.has_open_changes
+
+
+def test_ai_tracked_changes_still_open():  # AC-22
+    from app.processing.docx_review_state import AI_AUTHOR
+    from app.processing.docx_track_changes import DEFAULT_AUTHOR
+
+    attrs = 'w:id="{}" w:author="SimplerToday AI" w:date="2026-11-01T10:00:00Z"'
+    xml = (
+        "<w:p>"
+        f"<w:ins {attrs.format(1)}><w:r><w:t>added</w:t></w:r></w:ins>"
+        f"<w:del {attrs.format(2)}><w:r><w:delText>removed</w:delText></w:r></w:del>"
+        "</w:p>"
+    )
+    state = scan_review_state(_inject_body(_base_docx(), xml))
+    assert state.tracked_changes == 2 and state.has_open_changes
+    assert AI_AUTHOR == DEFAULT_AUTHOR == AI

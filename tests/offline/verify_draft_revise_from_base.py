@@ -65,6 +65,15 @@ SIM-239 (sources of the draft's dates and amounts; flag pinned per group):
  29. sources_disconnect  — the buffered reply keeps draftSources
  30. sources_stop        — a stop during matching does not cancel the turn
 
+SIM-238 (judgments and sections cited in the draft checked; flag pinned per group;
+fake Indian Kanoon functions, Vertex unconfigured, no HTTP):
+ 31. citations            — draftReview carries a high "not found" judgment item
+                            and a medium superseded-code item; only the quoted
+                            citation string was searched; no anchor emitted
+ 32. citations_view       — a view collaborator gets them without applyInstruction
+ 33. citations_disconnect — the buffered reply keeps the citation items
+ 34. citations_stop       — a stop during a lookup does not cancel the turn
+
 USAGE
     python tests/offline/verify_draft_revise_from_base.py
     python tests/offline/verify_draft_revise_from_base.py --list
@@ -1080,6 +1089,162 @@ async def check_sources_stop():
     check("the reply carries draftSources", len((resp or {}).get("draftSources") or []) == 4)
 
 
+# ---------------------------------------------------------------- SIM-238
+
+CITE_MD = (
+    "# WRITTEN SUBMISSIONS\n\n## Facts\n\n"
+    "As held in Fictitia Traders v. Imaginaria Logistics, (2031) 4 SCC 999, the duty applies.\n\n"
+    "The accused acted under Section 34 of the Indian Penal Code.\n\n"
+    "## Demand\n\nPay in fifteen days.\n"
+)
+KANOON_QUERIES = []
+
+
+def _install_citations(base_bytes, *, before_search=None):
+    """_install, plus a render that cites a judgment and an IPC section, and
+    fake Indian Kanoon search/fetch functions (the source answers, nothing
+    matches). Vertex is left unconfigured; no HTTP is made."""
+    import app.langgraph.draft_citation_check as C
+    import app.search.case_law_finder as CLF
+
+    _install(base_bytes)
+    C.reset_state()
+    KANOON_QUERIES.clear()
+
+    async def _render(prompt="", *_a, **_kw):
+        MODEL_CALLS.append("render")
+        return CITE_MD
+
+    async def _search(query, *, limit=8):
+        KANOON_QUERIES.append(query)
+        if before_search is not None:
+            await before_search()
+        return [], True, 200
+
+    async def _fetch(url, *, max_chars=14000):
+        return "", True, 200
+
+    _gc.gemini_client.generate_longform = _render
+    CLF.search_indiankanoon_with_status = _search
+    CLF.fetch_judgment_text_with_status = _fetch
+
+
+def _citations_on(on=True):
+    settings.draft_citation_check_enabled = on
+    settings.draft_citation_check_timeout_seconds = 5.0
+    settings.draft_citation_kanoon_min_interval_seconds = 0.0
+    settings.draft_citation_model_extract_enabled = False
+    settings.gcp_project_id = ""
+    settings.vertex_search_data_store_id = ""
+
+
+def _citation_items(resp):
+    return [s for s in ((resp or {}).get("draftReview") or {}).get("suggestions") or []
+            if s.get("category") == "citation"]
+
+
+async def check_citations():
+    print("\n[31] SIM-238 citation items on a delivered draft")
+    _citations_on()
+    try:
+        _install_citations(_docx())
+        resp = await _run(_payload())
+    finally:
+        _citations_on(False)
+    items = _citation_items(resp)
+    titles = [s.get("title") for s in items]
+    check("judgment not found: high item",
+          any(s.get("severity") == "high" and s.get("title") == "Citation not found: (2031) 4 SCC 999"
+              for s in items), str(titles))
+    check("superseded IPC: medium item",
+          any(s.get("severity") == "medium" and "Indian Penal Code" in s.get("title", "")
+              for s in items), str(titles))
+    check("all source=check", bool(items) and all(s.get("source") == "check" for s in items))
+    check("only the citation string was sent",
+          KANOON_QUERIES == ['"(2031) 4 SCC 999"'], str(KANOON_QUERIES))
+    check("no anchor emitted", "anchor" not in json.dumps(resp or {}))
+    check("stored with the session review",
+          len(_citation_items({"draftReview": SESSION.get("last_draft_review")})) == len(items))
+    check("payload validates", _validates(resp))
+
+
+async def check_citations_view():
+    print("\n[32] SIM-238 view collaborator")
+    viewer = "user_fictional_viewer"
+    hydrate = H.__dict__.get("_hydrate_workspace_caches")
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    _citations_on()
+    try:
+        _install_citations(_docx())
+        H._hydrate_workspace_caches = _no_hydrate
+        P._participants[WS] = {viewer: {"userId": viewer, "name": "", "permission": "view"}}
+        await H.on_user_message_request({
+            "content": "Add a demand paragraph.", "chatType": "DRAFTING_ASSISTANT",
+            "workspaceId": WS, "userId": OWNER, "chatId": "chat_fictional_sim238_view",
+            "timestamp": "2026-12-03T10:00:00Z", "actionableId": "draft_session_fictional",
+            "askedBy": {"userId": viewer, "name": ""},
+        })
+    finally:
+        _citations_on(False)
+        P.clear_participants(WS)
+        if hydrate is None:
+            H.__dict__.pop("_hydrate_workspace_caches", None)
+        else:
+            H._hydrate_workspace_caches = hydrate
+    out = [p for e, p in EMITS if e == "ai_response"]
+    resp = out[-1] if out else {}
+    items = _citation_items(resp)
+    check("citation items present for the viewer", bool(items))
+    check("no applyInstruction for the viewer", all("applyInstruction" not in s for s in items))
+    stored = _citation_items({"draftReview": SESSION.get("last_draft_review")})
+    check("stored review keeps the actions",
+          bool(stored) and all(s.get("applyInstruction") for s in stored))
+    check("payload validates", _validates(resp))
+
+
+async def check_citations_disconnect():
+    print("\n[33] SIM-238 undelivered reply")
+
+    class _DroppingSocket(_FakeSocket):
+        async def emit_ai_response(self, payload):
+            EMITS.append(("ai_response", payload))
+            return False
+
+    _citations_on()
+    H._socket_client = _DroppingSocket()
+    try:
+        _install_citations(_docx())
+        await _run(_payload())
+    finally:
+        H._socket_client = _FakeSocket()
+        _citations_on(False)
+    pending = H._pending_ai_responses.pop("chat_fictional_sim219", None) or {}
+    check("payload buffered for the reconnect", bool(pending))
+    check("buffered payload carries the citation items", bool(_citation_items(pending)))
+
+
+async def check_citations_stop():
+    print("\n[34] SIM-238 stop arrives during a lookup")
+    from app.socket.handlers.run_control import CANCELLABLE_RUN_EVENTS
+
+    async def _stop_arrives():
+        H._run_epochs[WS] = H._run_epochs.get(WS, 0) + 1
+
+    _citations_on()
+    try:
+        _install_citations(_docx(), before_search=_stop_arrives)
+        resp = await _run(_payload())
+    finally:
+        _citations_on(False)
+        H._run_epochs.pop(WS, None)
+    check("user_message_request is not cancellable",
+          "user_message_request" not in CANCELLABLE_RUN_EVENTS)
+    check("the turn was not cancelled: reply sent", bool(resp))
+    check("the reply carries the citation items", bool(_citation_items(resp)))
+
 CHECKS = [
     ("schema", check_schema),
     ("revised", check_revised),
@@ -1110,6 +1275,10 @@ CHECKS = [
     ("sources_view", check_sources_view),
     ("sources_disconnect", check_sources_disconnect),
     ("sources_stop", check_sources_stop),
+    ("citations", check_citations),
+    ("citations_view", check_citations_view),
+    ("citations_disconnect", check_citations_disconnect),
+    ("citations_stop", check_citations_stop),
 ]
 
 
@@ -1126,6 +1295,8 @@ async def main():
     # SIM-239: off unless a sources group turns it on (default false).
     settings.draft_sources_enabled = False
     settings.draft_sources_docx_comments_enabled = False
+    # SIM-238: off unless a citations group turns it on (default false).
+    settings.draft_citation_check_enabled = False
     for _, fn in CHECKS:
         if asyncio.iscoroutinefunction(fn):
             await fn()

@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SIM-238: every judgment and section cited in a draft, checked.** Behind
+  the new flag `DRAFT_CITATION_CHECK_ENABLED` (**default false**), the SIM-230
+  review of every English draft or revision now also checks its citations
+  (`app/langgraph/draft_citation_check.py`). Judgment citations (SCC with or
+  without a series, SCC OnLine, AIR, SCR, `YYYY INSC N`, High Court neutral
+  citations `YYYY:CODE:N`) and section references with their act are
+  extracted by deterministic patterns. Sections are checked against the
+  statutory register and section index: not in the act or omitted (high),
+  repealed act (medium), IPC/CrPC/Evidence Act superseded with the mapped
+  BNS/BNSS/BSA section (medium). Judgments are searched on Indian Kanoon by
+  the quoted citation string (**never the case name**), up to two pages
+  fetched and compared field by field across the reporter's known
+  renderings, then the case name against the title; Vertex AI Search is the
+  fallback. `not_found` (high) only when every source answered;
+  `name_mismatch` (medium); a source failure, rate limit, timeout or the cap
+  of 15 judgments is `could_not_check` (one grouped low item, no
+  `applyInstruction`). At most 8 per-citation items plus one folded item;
+  instructions ask the lawyer, never propose a citation. Runs concurrently
+  with the AI review, bounded by `DRAFT_CITATION_CHECK_TIMEOUT_SECONDS`
+  (20 s). Indian Kanoon requests are rate limited process-wide
+  (`DRAFT_CITATION_KANOON_MIN_INTERVAL_SECONDS` 1 s,
+  `DRAFT_CITATION_KANOON_MAX_CONCURRENCY` 2) with a 60 s pause after a
+  429/503; lookups are cached per citation in memory (found 7 days, not
+  found 1 day; never `could_not_check`). Vertex queries are billed as
+  `searchQueries` in the turn's metadata. Optional, **default false**:
+  `DRAFT_CITATION_MODEL_EXTRACT_ENABLED`, one metered model call
+  (`task="draft_citation_extract"`) that can only point at verbatim draft
+  text. New status-returning `search_indiankanoon_checked` /
+  `fetch_judgment_text_checked` (`app/search/case_law_finder.py`) and
+  Vertex `search_indiankanoon_checked`; the old functions are unchanged
+  wrappers. `citation_in_text` moved there from the Case Laws handler
+  (alias kept, behaviour unchanged). SIM-234 anchor rule: an item that
+  carries an internal anchor keeps it whatever its source, so each citation
+  comment sits on the citation's own text.
+  **Socket payload change (semantics only, no shape change):** the existing
+  `draftReview` category `citation` now also carries high and medium items
+  and a low item without `applyInstruction`; before, it was only the low
+  correspondence item. The backend's `draft-review.util.ts` must not filter
+  severities per category before the flag goes on.
+
 - **SIM-239: the source of every date and amount in a draft.** Behind the
   new flag `DRAFT_SOURCES_ENABLED` (**default false**), each English draft or
   revision delivered by the Drafting Assistant has its dates (full day, month

@@ -16,7 +16,12 @@ Two layers:
 - **AI review** (``ai_review``): one routed, metered model call (route key
   ``draft_review``) bounded by ``DRAFT_REVIEW_TIMEOUT_SECONDS``. Every item is
   validated in code; an item that asserts a case fact must quote the case
-  brief it was given. Any failure falls back to the free checks.
+  brief it was given. Any failure falls back to the free checks;
+- **citation check** (SIM-238, ``app.langgraph.draft_citation_check``,
+  behind ``DRAFT_CITATION_CHECK_ENABLED``): every judgment citation and
+  statute section of the draft verified against Indian Kanoon / Vertex AI
+  Search and the statutory register, run alongside the AI layer under its
+  own bound; problems are ``citation`` items with ``source="check"``.
 
 ``review_draft`` never raises anything but ``asyncio.CancelledError``. The
 score is computed here, never by the model. Nothing but counts and codes is
@@ -882,6 +887,11 @@ async def review_draft(
     SIM-237: ``profile_filled_keys`` suppresses ``missing_field`` for the
     template variables the advocates on record filled; ``mask``/``unmask``
     keep the advocates' values out of the review prompt.
+
+    SIM-238: with ``draft_citation_check_enabled`` the citation check runs
+    concurrently with the AI layer (both awaited here, no detached task); its
+    items are merged with :func:`add_findings` and keep their own anchors.
+    ``status`` keeps its meaning (whether the AI layer ran).
     """
     from app.core.config import settings
 
@@ -904,34 +914,66 @@ async def review_draft(
     except Exception as exc:
         logger.opt(exception=exc).warning("draft_review free checks failed; no review")
         return None
+    async def _ai_part() -> Tuple[List[Dict[str, Any]], str, int]:
+        try:
+            return await ai_review(
+                markdown=markdown,
+                findings=findings,
+                role=role,
+                draft_title=draft_title,
+                document_type=document_type,
+                template_tone=template_tone,
+                filing_context=filing_context,
+                guardrail_level=guardrail_level,
+                case_summary=case_summary,
+                case_facts_brief=case_facts_brief,
+                applicable_laws_brief=applicable_laws_brief,
+                draft_language=draft_language,
+                timeout_seconds=float(getattr(settings, "draft_review_timeout_seconds", 45.0) or 0),
+                enabled=bool(getattr(settings, "draft_review_ai_enabled", True)),
+                mask=mask,
+                unmask=unmask,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.opt(exception=exc).warning("draft_review AI layer failed")
+            return [], AI_STATUS_ERROR, 0
+
+    async def _citation_part() -> List[Dict[str, Any]]:
+        # SIM-238: judgments and sections checked alongside the AI layer, under
+        # their own (lower) bound, so the turn waits for the slower of the two.
+        if not bool(getattr(settings, "draft_citation_check_enabled", False)):
+            return []
+        try:
+            from app.langgraph.draft_citation_check import check_draft_citations
+
+            checked = await check_draft_citations(
+                markdown,
+                timeout_seconds=float(
+                    getattr(settings, "draft_citation_check_timeout_seconds", 20.0) or 0),
+                draft_language=draft_language,
+            )
+            return list(checked.items)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("draft_review citation check failed: {}", type(exc).__name__)
+            return []
+
     try:
-        ai_items, ai_status, dropped = await ai_review(
-            markdown=markdown,
-            findings=findings,
-            role=role,
-            draft_title=draft_title,
-            document_type=document_type,
-            template_tone=template_tone,
-            filing_context=filing_context,
-            guardrail_level=guardrail_level,
-            case_summary=case_summary,
-            case_facts_brief=case_facts_brief,
-            applicable_laws_brief=applicable_laws_brief,
-            draft_language=draft_language,
-            timeout_seconds=float(getattr(settings, "draft_review_timeout_seconds", 45.0) or 0),
-            enabled=bool(getattr(settings, "draft_review_ai_enabled", True)),
-            mask=mask,
-            unmask=unmask,
+        (ai_items, ai_status, dropped), citation_findings = await asyncio.gather(
+            _ai_part(), _citation_part(),
         )
     except asyncio.CancelledError:
         logger.warning("draft_review cancelled draft_chars={}", chars(markdown))
         raise
-    except Exception as exc:
-        logger.opt(exception=exc).warning("draft_review AI layer failed")
-        ai_items, ai_status, dropped = [], AI_STATUS_ERROR, 0
     review = build_review(
         version=version, findings=findings, ai_items=ai_items, ai_status=ai_status,
     )
+    # SIM-238: merged like any free check (order, ids, score); each carries
+    # its internal anchor, the citation's own text.
+    review = add_findings(review, citation_findings) or review
     # SIM-234: internal anchors of the free-check items, for the Word
     # comments; popped with the AI anchors before anything stores the review.
     try:
@@ -947,8 +989,12 @@ async def review_draft(
     except Exception as exc:
         logger.warning("draft_review check anchors failed: {}", type(exc).__name__)
         by_category = {}
+    # An item that already carries an internal anchor (an AI quote, a SIM-238
+    # citation) keeps it, whatever its source; the category anchor is the
+    # fallback for the others.
     for s in review["suggestions"]:
-        if s.get("source") == "check" and s.get("category") in by_category:
+        if (s.get("source") == "check" and s.get("category") in by_category
+                and "anchor" not in s):
             s["anchor"] = by_category[s["category"]]
     logger.info(
         "draft_review suggestions={} deterministic={} ai={} dropped={} source={} status={} "

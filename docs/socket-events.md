@@ -230,6 +230,15 @@ when there are none. Echoed with the same version like `draftReview`; the
 same for a `view` collaborator. It also adds the `draftReview` category
 `unsourced_fact` (one count-only medium item when any fact is `not_found`).
 
+SIM-238 changes no shape: behind `DRAFT_CITATION_CHECK_ENABLED` (default
+false), `draftReview.suggestions[]` gains `citation` items (`source:
+"check"`) for judgment citations not found (high), case names that do not
+match (medium), sections not in the act or omitted (high), repealed acts and
+superseded codes (medium), and one grouped low item, without
+`applyInstruction`, for citations that could not be checked
+(`app/langgraph/draft_citation_check.py`). Before, `citation` was only the
+low-severity correspondence item.
+
 SIM-237 adds three optional `user_message_request` fields and one
 `ai_response` field (additive; `ADVOCATE_PROFILE_FILL_ENABLED`, default true).
 `Advocate` (`AdvocatePayload` in `app/socket/schemas.py`) is

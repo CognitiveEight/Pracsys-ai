@@ -226,7 +226,8 @@ def review_comment_items(
 
     AI items anchor on their quote, then their ``location`` heading; check
     items on their deterministic marker (totals marker, flagged citation,
-    first matching placeholder). Anything else falls back to the first body
+    first matching placeholder, or for a SIM-238 citation check item the
+    citation's own text). Anything else falls back to the first body
     paragraph. ``applyInstruction`` is never written.
     """
     anchors = anchors or {}

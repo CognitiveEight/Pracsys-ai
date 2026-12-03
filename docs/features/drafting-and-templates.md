@@ -283,7 +283,9 @@ and lists them in its comments panel
 - anchoring: AI items on an internal `anchor` quote the review model may
   return (validated against the draft, popped before the review is stored or
   emitted), then their `location` heading; `totals`, `citation` and
-  `missing_field` on their marker; anything else, or an anchor not found, on
+  `missing_field` on their marker (a SIM-238 citation item on its own
+  citation text: an item carrying an internal anchor keeps it, whatever its
+  source); anything else, or an anchor not found, on
   the first body paragraph. Exact match first, then a normalised one; runs
   are never split for these (SIM-239 fact comments split a run so the
   comment covers only the fact); markers never go inside `w:ins`/`w:del`;
@@ -356,6 +358,68 @@ Backend: accept the `unsourced_fact` category in `draft-review.util.ts`,
 pass `draftSources` through and store it with the version. Frontend: mark
 each fact in the draft view, show its source on hover or click and open the
 document at the page, row or timestamp.
+
+### Every judgment and section cited in a draft, checked (SIM-238)
+
+Behind `DRAFT_CITATION_CHECK_ENABLED` (default **false**; leave it off until
+the labelled live check in the acceptance criteria is signed off), every
+English draft or revision has its citations checked inside the SIM-230
+review (`app/langgraph/draft_citation_check.py`):
+
+- **Extraction** (deterministic): judgment citations in the forms
+  `(YYYY) N SCC NNN` (with an optional series such as `(Cri)` or `(L&S)`),
+  `YYYY SCC OnLine <court> NNN`, `AIR YYYY <court> NNN`, `(YYYY) N SCR NNN` /
+  `[YYYY] N SCR NNN`, `YYYY INSC NNN` and High Court neutral citations
+  `YYYY:<CODE>[-BENCH]:NNNN`; dots and Markdown emphasis do not matter, each
+  citation is checked once, with the nearest `A v. B` before it as its case
+  name. Nothing inside a URL, a placeholder or a `<check total>` marker.
+  Other reporters (Cri LJ, ILR, JT, SCALE, MANU) are only counted. Section
+  references (`Section N`, `Sections N, M and P`, `s. N`, `Sec. N`, `u/s N`)
+  are checked only when their clause names the act (`of the X Act, YYYY`,
+  `, X Act`, or an abbreviation the register knows: BNS, IPC, CPC, NI Act, …).
+- **Sections** against the statutory register and the India Code section
+  index (`check_provision`): not in the act or omitted is `invalid` (high);
+  a repealed act (medium, names what repealed it); IPC, CrPC or the Evidence
+  Act is superseded (medium, names the mapped BNS/BNSS/BSA section and asks
+  whether the facts precede the new codes). Unknown acts and verified
+  sections give no item.
+- **Judgments** against Indian Kanoon: a search for the quoted citation
+  string, then up to two judgment pages fetched and compared on the
+  citation's fields in every rendering known for the reporter (Indian
+  Kanoon prints `AIR 2034 SC 812` as `2034 AIR 812`), then the case name
+  against the judgment's title. Vertex AI Search is the fallback when Indian
+  Kanoon answered without a match. `verified` (no item), `name_mismatch`
+  (medium), `not_found` (high; only when every source answered) and
+  `could_not_check` (source failed, rate limit, timeout, or past the cap of
+  15 judgments; one grouped low item without `applyInstruction`). **Only
+  the citation string leaves the service**, never a case name or draft text.
+- **Bounds.** Runs concurrently with the AI review, under its own
+  `DRAFT_CITATION_CHECK_TIMEOUT_SECONDS` (20 s); unfinished lookups are
+  `could_not_check` and the draft is never held further. Indian Kanoon
+  requests are rate limited process-wide
+  (`DRAFT_CITATION_KANOON_MIN_INTERVAL_SECONDS`, 1 s;
+  `DRAFT_CITATION_KANOON_MAX_CONCURRENCY`, 2) and paused for 60 s after a
+  429/503, when lookups go to Vertex only. Results are cached per citation
+  in memory (found 7 days, not found 1 day, at most 2,000; never
+  `could_not_check`); the name is re-compared per draft.
+- **Items.** Category `citation`, `source: check`, at most 8 per draft plus
+  one folded item; instructions ask the lawyer for the right citation and
+  never propose one. With SIM-234 on, each becomes a Word comment anchored
+  on the citation's own text.
+- **Optional model pass** (`DRAFT_CITATION_MODEL_EXTRACT_ENABLED`, default
+  false): one metered call (`task="draft_citation_extract"`) when a case name
+  has no recognised citation; it may only point at verbatim draft text that
+  parses as a citation.
+- **Cost and logs.** Vertex queries are billed as `searchQueries` in the
+  turn's `metadata`; the Indian Kanoon scrape is free. One
+  `draft_citation_check judgments= sections= verified= name_mismatch=
+  not_found= unchecked= invalid= superseded= repealed= unrecognised= no_act=
+  cache_hits= kanoon_requests= vertex_queries= rate_limited= model_extract=
+  items= timeout= skipped= ms=` line per checked draft; counts and codes only.
+
+Backend: the `citation` category now also carries high and medium items;
+`draft-review.util.ts` must not filter severities per category. Frontend: no
+change needed (no new category or field).
 
 ### Advocates on record from the firm's directory (SIM-237)
 
@@ -560,6 +624,10 @@ Outbound:
   of `tests/offline/verify_rag.py` (local Qdrant, with a timing check) and
   the attribution-cache check in `tests/offline/verify_workspace_lifecycle.py`
   cover SIM-239.
+- `tests/test_draft_citation_check.py` (fake Indian Kanoon and Vertex, no
+  HTTP; fictional pages in `tests/fixtures/kanoon/`), the SIM-238 tests in
+  `tests/test_draft_review.py` and the `citations*` groups of
+  `tests/offline/verify_draft_revise_from_base.py` cover SIM-238.
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.
@@ -593,3 +661,4 @@ Outbound:
 | 2026-12-03 | Review suggestions as Word comments in the delivered file (flag, default off); `draftReview.inDocument`; AI comments exempt from open changes and stripped on rewrite | SIM-234 |
 | 2026-12-03 | Advocates on record filled from the firm's directory; one "which advocates" question; `advocatesOnRecordSelected`; values masked from every prompt | SIM-237 |
 | 2026-12-03 | The source of every date and amount of a draft (`ai_response.draftSources`, flag, default off); `unsourced_fact` review item; optional Word comments per fact | SIM-239 |
+| 2026-12-03 | Every judgment and section cited in a draft checked (Indian Kanoon, Vertex AI Search, statutory register; flag, default off); problems as `citation` review items | SIM-238 |

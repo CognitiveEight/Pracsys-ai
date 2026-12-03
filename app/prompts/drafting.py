@@ -4192,3 +4192,47 @@ draft; never invent a fact. Where an item concerns specific text, give its
         cats=cats,
         draft=(draft_markdown or "").strip(),
     )
+
+
+# ---------------------------------------------------------------------------
+# SIM-238: optional model fallback that points at judgment citations the
+# deterministic patterns missed. Its output is only ever a pointer: each
+# string must be a verbatim substring of the draft that parses as a citation.
+# ---------------------------------------------------------------------------
+
+DRAFT_CITATION_EXTRACT_INSTRUCTION = """You find the judgment citations in an
+Indian legal draft.
+
+Rules:
+- A judgment citation is the reporter reference of a reported judgment: for
+  example a "(year) volume SCC page" form, "year SCC OnLine court page",
+  "AIR year court page", "(year) volume SCR page", a Supreme Court neutral
+  citation "year INSC number", or a High Court neutral citation
+  "year:CODE:number".
+- Copy each citation character for character from the DRAFT. Copy only the
+  citation itself, never the case name, the court's name in words or any
+  other text.
+- Never correct, complete, normalise or invent a citation. If a citation is
+  incomplete in the draft, leave it out.
+- Statute sections, articles, orders and rules are not judgment citations.
+- Return ONLY a JSON array of strings. Return [] when there is none.
+"""
+
+
+def build_draft_citation_extract_prompt(
+    *, draft_markdown: str, already_found: Optional[List[str]] = None
+) -> str:
+    """Build the user prompt for the optional citation extraction (SIM-238)."""
+    found = [str(c).strip() for c in (already_found or []) if str(c).strip()]
+    found_block = "\n".join("- {}".format(c) for c in found) or "- (none)"
+    return """ALREADY FOUND (do not repeat):
+{found}
+
+DRAFT:
+\"\"\"
+{draft}
+\"\"\"
+
+TASK: list every other judgment citation in the DRAFT, copied exactly, as a
+JSON array of strings.
+""".format(found=found_block, draft=(draft_markdown or "").strip())

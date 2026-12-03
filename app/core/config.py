@@ -444,6 +444,19 @@ class Settings(BaseSettings):
     draft_sources_enabled: bool = False
     draft_sources_timeout_seconds: float = 8.0
     draft_sources_docx_comments_enabled: bool = False
+    # SIM-238: check every judgment citation (Indian Kanoon, then Vertex AI
+    # Search) and statute section (the statutory register) of a delivered
+    # English draft; problems become "citation" review items. Runs alongside
+    # the AI review layer, bounded by its own timeout. Only the citation
+    # string leaves the service, never a case name. Indian Kanoon requests are
+    # rate limited process-wide (min interval, max concurrency). MODEL_EXTRACT
+    # adds one metered model call (task "draft_citation_extract") that points
+    # at citations the patterns missed (verbatim text only).
+    draft_citation_check_enabled: bool = False
+    draft_citation_check_timeout_seconds: float = 20.0
+    draft_citation_kanoon_min_interval_seconds: float = 1.0
+    draft_citation_kanoon_max_concurrency: int = 2
+    draft_citation_model_extract_enabled: bool = False
     # SIM-237: fill advocate placeholders from the case's advocates on record
     # (user_message_request.advocatesOnRecord / advocateDirectory /
     # assistingAdvocate), ask once when the case has no list, and mask the

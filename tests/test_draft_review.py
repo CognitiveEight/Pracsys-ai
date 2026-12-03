@@ -1056,3 +1056,250 @@ def test_heading_of_matches_draft_headings():
     md = "# LEGAL NOTICE\n**Facts**\nPRAYER\n| A | B |\nplain text line\n"
     assert R.draft_headings(md) == ["LEGAL NOTICE", "Facts", "PRAYER"]
     assert R.heading_of("| TOTAL | 5 |") is None and R.heading_of("plain text") is None
+
+
+# ---------------------------------------------------------------- SIM-238
+
+CITE_MD = """# WRITTEN SUBMISSIONS
+
+1. As held in Fictitia Traders v. Imaginaria Logistics, (2031) 4 SCC 999, the duty applies.
+
+2. The claim lies under Section 999 of the Negotiable Instruments Act, 1881.
+
+Advocate for the Petitioner
+
+Place: Fictional City
+Date: 10 March 2026
+"""
+
+
+def _citation_item(text, severity="high"):
+    item = R._item("citation", severity, "Citation not found: {}".format(text),
+                   "Indian Kanoon returned no judgment carrying the citation {}.".format(text),
+                   "Ask me for the correct citation of the judgment cited as {}.".format(text))
+    item["anchor"] = text
+    return item
+
+
+class _CaptureLog:
+    def __init__(self, level="DEBUG"):
+        self.level = level
+        self.messages = []
+
+    def __enter__(self):
+        self._id = logger.add(lambda m: self.messages.append(m.record["message"]),
+                              level=self.level)
+        return self
+
+    def __exit__(self, *a):
+        logger.remove(self._id)
+
+
+@pytest.fixture
+def cite_check(monkeypatch):
+    """A fake citation check: records its timing, returns ``items``."""
+    from app.langgraph import draft_citation_check as C
+
+    state = {"items": [_citation_item("(2031) 4 SCC 999")], "delay": 0.0, "calls": [],
+             "raise": None}
+
+    async def _fake(markdown, *, timeout_seconds, draft_language=None, model_extract=None):
+        loop = asyncio.get_running_loop()
+        state["calls"].append({"start": loop.time(), "timeout": timeout_seconds,
+                               "language": draft_language})
+        if state["raise"] is not None:
+            raise state["raise"]
+        if state["delay"]:
+            await asyncio.sleep(state["delay"])
+        state["calls"][-1]["end"] = loop.time()
+        return C.CitationCheckResult(items=[dict(i) for i in state["items"]])
+
+    monkeypatch.setattr(C, "check_draft_citations", _fake)
+    monkeypatch.setattr(settings, "draft_citation_check_enabled", True)
+    monkeypatch.setattr(settings, "draft_citation_check_timeout_seconds", 3.0)
+    return state
+
+
+async def test_citation_check_runs_alongside_ai(model, cite_check):  # AC-31
+    loop = asyncio.get_running_loop()
+    ai = {}
+
+    async def _ai_sleeps():
+        ai["start"] = loop.time()
+        await asyncio.sleep(0.2)
+        ai["end"] = loop.time()
+
+    model.before_review = _ai_sleeps
+    cite_check["delay"] = 0.2
+    started = loop.time()
+    review = await _review(md=CITE_MD)
+    took = loop.time() - started
+    cite = cite_check["calls"][0]
+    assert cite["start"] < ai["end"] and ai["start"] < cite["end"]
+    assert took < 0.35
+    citation = [s for s in review["suggestions"] if s["category"] == "citation"]
+    assert len(citation) == 1 and citation[0]["source"] == "check"
+    assert citation[0]["severity"] == "high"
+    assert review["score"] == R.review_score(review["suggestions"])
+    assert review["status"] == "complete"
+    assert cite["timeout"] == 3.0
+    R.pop_comment_anchors(review)
+    DraftReview(**review)
+
+
+async def test_citation_check_off_by_default(model, monkeypatch):  # AC-32
+    from app.core.config import Settings
+    from app.search import case_law_finder as CLF
+
+    assert Settings.model_fields["draft_citation_check_enabled"].default is False
+    assert Settings.model_fields["draft_citation_model_extract_enabled"].default is False
+    monkeypatch.setattr(settings, "draft_citation_check_enabled", False)
+    calls = []
+
+    async def _no_http(*a, **k):
+        calls.append(True)
+        return [], True, 200
+
+    monkeypatch.setattr(CLF, "search_indiankanoon_with_status", _no_http)
+    monkeypatch.setattr(CLF, "fetch_judgment_text_with_status", _no_http)
+    with _CaptureLog() as rec:
+        review = await _review(md=CITE_MD)
+    assert calls == []
+    assert not [m for m in rec.messages if m.startswith("draft_citation_check")]
+    assert all(s["category"] != "citation" for s in review["suggestions"])
+
+
+async def test_citation_check_without_ai_layer(model, cite_check, monkeypatch):  # AC-33
+    monkeypatch.setattr(settings, "draft_review_ai_enabled", False)
+    review = await _review(md=CITE_MD)
+    assert model.review_calls == []
+    assert [s["category"] for s in review["suggestions"]].count("citation") == 1
+    assert review["status"] == "partial"
+
+
+async def test_citation_check_skipped_non_english(model, monkeypatch):  # AC-34
+    from app.langgraph import draft_citation_check as C
+    from app.search import case_law_finder as CLF
+
+    C.reset_state()
+    monkeypatch.setattr(settings, "draft_citation_check_enabled", True)
+    calls = []
+
+    async def _no_http(*a, **k):
+        calls.append(True)
+        return [], True, 200
+
+    monkeypatch.setattr(CLF, "search_indiankanoon_with_status", _no_http)
+    monkeypatch.setattr(CLF, "fetch_judgment_text_with_status", _no_http)
+    with _CaptureLog() as rec:
+        review = await _review(md=CITE_MD, draft_language="Hindi")
+    assert calls == []
+    lines = [m for m in rec.messages if m.startswith("draft_citation_check ")]
+    assert len(lines) == 1 and "skipped=language" in lines[0]
+    assert all(s["category"] != "citation" for s in review["suggestions"])
+
+
+async def test_citation_check_crash_isolated(model, cite_check):  # AC-45
+    cite_check["raise"] = ValueError("fictional")
+    model.review_response = _ai_json([_ai_item(1)])
+    with _CaptureLog(level="WARNING") as rec:
+        review = await _review(md=CITE_MD)
+    assert review is not None and review["status"] == "complete"
+    assert any(s["source"] == "ai" for s in review["suggestions"])
+    assert rec.messages == ["draft_review citation check failed: ValueError"]
+
+
+async def test_citation_cancel_propagates(model, cite_check):  # AC-40 (review_draft)
+    cite_check["delay"] = 5.0
+    task = asyncio.ensure_future(_review(md=CITE_MD))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_citation_items_keep_own_anchor(model, cite_check):
+    """SIM-234 anchor rule (SIM-238 design section 8): an item with an internal
+    anchor keeps it whatever its source; the correspondence citation item
+    still anchors on the first flagged citation."""
+    stray = ["Section 1 of the Fictional Act", "Section 2 of the Fictional Act",
+             "Section 3 of the Fictional Act", "Section 4 of the Fictional Act"]
+    review = await _review(md=CITE_MD, document_class=DOC_CLASS_CORRESPONDENCE,
+                           unsupported_citations=stray, citation_budget=3)
+    anchors = R.pop_comment_anchors(review)
+    by_title = {s["title"]: anchors.get(s["id"]) for s in review["suggestions"]}
+    assert by_title["Citation not found: (2031) 4 SCC 999"] == "(2031) 4 SCC 999"
+    corr = next(s for s in review["suggestions"]
+                if s["category"] == "citation" and s["severity"] == "low")
+    assert anchors[corr["id"]] == stray[0]
+
+
+async def test_citation_comment_on_citation_text(model, cite_check):  # AC-52 (automated part)
+    import io
+    import zipfile
+
+    from lxml import etree
+
+    from app.processing import docx_review_comments as C
+    from app.processing.docx_generator import render_markdown_to_docx
+
+    review = await _review(md=CITE_MD)
+    anchors = R.pop_comment_anchors(review)
+    data = render_markdown_to_docx(CITE_MD, template_docx_bytes=None, title="Fictional")
+    res = C.add_review_comments(data, C.review_comment_items(review, anchors))
+    assert res.placed
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(io.BytesIO(res.docx)) as zf:
+        comments = etree.fromstring(zf.read("word/comments.xml"))
+        body = etree.fromstring(zf.read("word/document.xml"))
+    cid = next(c.get(w + "id") for c in comments.iter(w + "comment")
+               if "Citation not found" in "".join(t.text or "" for t in c.iter(w + "t")))
+    inside, text = False, []
+    for el in body.iter():
+        if el.tag == w + "commentRangeStart" and el.get(w + "id") == cid:
+            inside = True
+        elif el.tag == w + "commentRangeEnd" and el.get(w + "id") == cid:
+            break
+        elif inside and el.tag == w + "t":
+            text.append(el.text or "")
+    # SIM-234 places a quote or marker anchor on the run(s) holding it,
+    # without splitting runs: the citation's own paragraph, not the fallback.
+    covered = "".join(text)
+    assert "(2031) 4 SCC 999" in covered and "WRITTEN SUBMISSIONS" not in covered
+
+
+async def test_citation_cost_in_ai_response_metadata(handler, model, monkeypatch):  # AC-47
+    from app.langgraph import draft_citation_check as C
+    from app.search import case_law_finder as CLF
+    from app.search import vertex_ai_search as V
+
+    H, emits = handler
+    C.reset_state()
+    agent = _Agent(monkeypatch, render_md=CITE_MD)
+    agent.session.update(_state())
+    monkeypatch.setattr(settings, "draft_citation_check_enabled", True)
+    monkeypatch.setattr(settings, "draft_citation_kanoon_min_interval_seconds", 0.0)
+    monkeypatch.setattr(settings, "gcp_project_id", "fictional-project")
+    monkeypatch.setattr(settings, "vertex_search_data_store_id", "fictional-store")
+
+    class _Retriever:
+        async def ainvoke(self, _query):
+            return []
+
+    async def _answered_empty(*a, **k):
+        return [], True, 200
+
+    monkeypatch.setattr(V, "_retriever", _Retriever())
+    monkeypatch.setattr(CLF, "search_indiankanoon_with_status", _answered_empty)
+    token, _scope = begin_usage()
+    try:
+        with logger.contextualize(workspace_id=WS):
+            resp = await _handle(H, emits)
+    finally:
+        reset_usage(token)
+        C.reset_state()
+    assert resp["metadata"]["searchQueries"] == 1
+    titles = [s["title"] for s in resp["draftReview"]["suggestions"]]
+    assert "Citation not found: (2031) 4 SCC 999" in titles
+    assert "anchor" not in json.dumps(resp)
+    AIResponsePayload(**resp)

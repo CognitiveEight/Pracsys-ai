@@ -1321,6 +1321,12 @@ class DraftReviewSuggestion(BaseModel):
     ``applyInstruction`` is sent back by the frontend as the next chat
     message; the existing revision path applies it. Absent for a ``view``
     collaborator. ``source`` is ``check`` (free check) or ``ai``.
+
+    SIM-238 widens ``citation`` (no shape change): besides the low
+    correspondence item, it carries the citation check's items (judgment not
+    found or misnamed, section not in the act, repealed or superseded act;
+    high, medium or low; the grouped "could not be checked" item has no
+    ``applyInstruction``).
     """
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")

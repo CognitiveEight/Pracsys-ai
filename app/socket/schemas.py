@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 # ============================================================================
@@ -693,6 +694,184 @@ class DraftDocxBuildResponsePayload(BaseModel):
         ]
     ] = None
     placeholderCount: Optional[int] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+#: Largest inline draft text one side of a draft_compare_request may carry
+#: (characters; the validation cap on raw input). The compare cap after
+#: conversion is ``settings.draft_compare_max_chars``.
+DRAFT_COMPARE_MAX_INLINE_CHARS = DRAFT_DOCX_BUILD_MAX_CONTENT_CHARS
+
+
+class DraftCompareSide(BaseModel):
+    """
+    One version in a draft_compare_request (SIM-229).
+
+    Exactly one of ``url`` (a short-lived signed link to the stored .docx,
+    with its ``sha256``) and ``content`` (inline Markdown, or HTML from the
+    in-app editor). ``url`` is read once and never stored or logged raw;
+    ``content`` is case content and never logged.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: int = Field(ge=0)
+    url: Optional[str] = None
+    sha256: Optional[str] = None
+    content: Optional[str] = Field(default=None, max_length=DRAFT_COMPARE_MAX_INLINE_CHARS)
+    format: Literal["markdown", "html"] = "markdown"
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _no_bool_version(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("version must be an integer")
+        return value
+
+    @field_validator("url", "sha256", mode="before")
+    @classmethod
+    def _strip(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _lower_format(cls, value: Any) -> Any:
+        if value is None:
+            return "markdown"
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "DraftCompareSide":
+        has_url = bool(self.url)
+        has_content = self.content is not None
+        if has_url == has_content:
+            raise ValueError("exactly one of url and content is required")
+        if has_url and not self.sha256:
+            raise ValueError("sha256 is required with url")
+        return self
+
+    @property
+    def source(self) -> str:
+        """``url`` or ``inline``; safe to log."""
+        return "url" if self.url else "inline"
+
+
+class DraftCompareRequestPayload(BaseModel):
+    """
+    Payload for draft_compare_request (Server -> AI, SIM-229).
+
+    Compare two saved versions of a draft: ``left`` is the older/base
+    version, ``right`` the newer. ``summarize`` (default true) asks for the AI
+    summary of the changes. Answered by ``draft_compare_response``, always.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str = Field(min_length=1)
+    workspaceId: str = Field(min_length=1)
+    userId: str = Field(min_length=1)  # the case owner
+    draftId: str = Field(min_length=1)
+    left: DraftCompareSide
+    right: DraftCompareSide
+    summarize: bool = True
+    timestamp: Optional[str] = None
+
+    @field_validator("requestId", "workspaceId", "userId", "draftId", mode="before")
+    @classmethod
+    def _strip_ids(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class CompareSpan(BaseModel):
+    """A run of words in a changed block: ``equal``/``delete`` on the left,
+    ``equal``/``insert`` on the right."""
+
+    text: str
+    op: Literal["equal", "delete", "insert"]
+
+
+class CompareBlock(BaseModel):
+    """One aligned block of a draft comparison (SIM-229)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    kind: Literal["equal", "changed", "inserted", "deleted"]
+    blockType: Literal["heading", "para", "bullet", "number", "table"]
+    level: Optional[int] = None
+    leftMarker: Optional[str] = None
+    rightMarker: Optional[str] = None
+    left: Optional[str] = None
+    right: Optional[str] = None
+    leftSpans: Optional[List[CompareSpan]] = None
+    rightSpans: Optional[List[CompareSpan]] = None
+
+
+class CompareStats(BaseModel):
+    """Counts for a draft comparison (SIM-229)."""
+
+    insertedBlocks: int = 0
+    deletedBlocks: int = 0
+    changedBlocks: int = 0
+    unchangedBlocks: int = 0
+    insertedWords: int = 0
+    deletedWords: int = 0
+
+
+class CompareMaterialChange(BaseModel):
+    """One legally material change named by the summary; cites ``blocks``."""
+
+    blockIndex: int
+    category: Literal[
+        "parties", "amounts", "dates", "reliefs", "clause_added", "clause_removed", "other"
+    ]
+    description: str
+
+
+class CompareSummary(BaseModel):
+    """The AI summary of a comparison (validated; adds no facts)."""
+
+    overview: str = ""
+    materialChanges: List[CompareMaterialChange] = Field(default_factory=list)
+
+
+class DraftCompareResponsePayload(BaseModel):
+    """
+    Payload for draft_compare_response (AI -> Server, SIM-229).
+
+    ``errorCode`` / ``errorSide`` only when ``status`` is ``error`` (short
+    codes, never text or a URL). ``blocks``, ``stats`` and ``summaryStatus``
+    only when it is ``ok``; ``summary`` when ``summaryStatus`` is ``ok`` or
+    ``partial``. ``metadata`` (the usual cost block) only when a model was
+    called.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str
+    workspaceId: Optional[str] = None
+    draftId: Optional[str] = None
+    status: Literal["ok", "error"]
+    errorCode: Optional[
+        Literal[
+            "invalid_request",
+            "base_unreadable",
+            "digest_mismatch",
+            "too_large",
+            "timeout",
+            "compare_failed",
+        ]
+    ] = None
+    errorSide: Optional[Literal["left", "right"]] = None
+    leftVersion: Optional[int] = None
+    rightVersion: Optional[int] = None
+    blocks: Optional[List[CompareBlock]] = None
+    stats: Optional[CompareStats] = None
+    summaryStatus: Optional[
+        Literal["ok", "partial", "failed", "no_changes", "not_requested", "disabled"]
+    ] = None
+    summary: Optional[CompareSummary] = None
     metadata: Optional[Dict[str, Any]] = None
 
 

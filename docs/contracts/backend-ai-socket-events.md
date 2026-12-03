@@ -89,6 +89,7 @@ says otherwise, `aiModel` is not used.
 | `add_relevant_party` / `edit_relevant_party` / `delete_relevant_party` | backend → AI | Lawyer edits the Relevant Parties panel | `workspaceId`, `userId`, `partyId` (edit, delete), party fields | Apply the change. Re-emit `relevant_parties`. |
 | `analysis_docx_generate_request` | backend → AI | Export of the analysis to DOCX | `requestId`, `workspaceId`, `documentSource`, `contentHash`, `trigger` | Normalise the text. Reply `analysis_docx_generate_response`. |
 | `draft_file_build_request` | backend → AI | "Rebuild Word file", or the first Word file of an older draft | `requestId`, `purpose`, `workspaceId`, `userId`, `draftId`, `content`, `format` (`markdown` / `html`), `formatLayout` (or null), `timestamp` | Build the .docx from `content` with `formatLayout` applied and always reply `draft_file_build_response`. Swallow a re-send while in flight; answer a re-send from cache for 10 minutes. A purged or pending-purge case is refused (`invalid_request`) and the purge is **not** revoked. Not cancelled by Stop. See "Drafting Word file" below (SIM-216). |
+| `draft_compare_request` | backend → AI | Lawyer compares two saved versions of a draft | `requestId`, `workspaceId`, `userId`, `draftId`, `left`, `right` (each `{version, url, sha256}` or `{version, content, format}`), `summarize` (default true), `timestamp` | Compare the two versions and always reply `draft_compare_response`. Swallow a re-send while in flight; answer a re-send from cache for 10 minutes. A purged or pending-purge case is refused (`invalid_request`) and the purge is **not** revoked. Not cancelled by Stop. See "Comparing draft versions" below (SIM-229). |
 | `request_blueprint_proposal` | backend → AI | Admin uploads or re-profiles a Global Template Library draft | `scope`, `templateId`, `fileHash`, `fileUrl`, `originalName`, `mimeType` (no `userId`) | Profile it as a draft (never suggested); a request without `scope` is treated as global. Reply `template_blueprint_proposal` with `scope: "global"`, no `userId`, the same `fileHash`; `status: "failed"` with a short `error` on failure. |
 | `global_template_sync` | backend → AI | Admin publishes, retires or deletes a global template (once for the platform) | `action` (`published`, `retired`, `deleted`), `templates[]` (`id`, `version`, `name`, `originalName`, `category`, `kind`, `extension`, `mimeType`, `size`, `fileHash`, `fileUrl`, `formatting`, `draftCategory`) | `published`: add or replace the current version; the same version and hash is a no-op. `retired`: stop suggesting it; drafts already started keep working. `deleted`: erase what is held. |
 | `global_template_sync_response` | backend → AI | Reply to `request_global_template_sync` | `requestId` (always echoed), `count`, `templates[]` | Full replace: hold every listed template as published; retire every held id not listed. An empty list is valid. |
@@ -111,6 +112,7 @@ says otherwise, `aiModel` is not used.
 | `applicable_law_relevance_response` | AI → backend | After the panel emit for the same request | `workspaceId`, `userId`, `law`, `requestId` | Match it to the request by `requestId`. |
 | `analysis_docx_generate_response` | AI → backend | Reply to the DOCX request | `requestId`, normalised document | Build the DOCX. |
 | `draft_file_build_response` | AI → backend | Reply to every `draft_file_build_request` | `requestId`, `workspaceId`, `draftId`, `status` (`ok` / `error`), `downloadUrl` (ok only), `errorCode` (error only), `placeholderCount`, `metadata` (only when a model was called) | Match by `requestId`. On `ok`, copy the file at once into the backend's own storage as the pending version. On `error`, report that version failed. Record the cost when `metadata` is present. |
+| `draft_compare_response` | AI → backend | Reply to every `draft_compare_request` | `requestId`, `workspaceId`, `draftId`, `status` (`ok` / `error`), `leftVersion`, `rightVersion`, `blocks` + `stats` + `summaryStatus` + `summary` (ok only), `errorCode` + `errorSide` (error only), `metadata` (only when a model was called) | Match by `requestId`. Show the two versions side by side from `blocks`. Label `summary` as AI-generated. Record the cost when `metadata` is present. |
 | `case_law_document_response` | AI → backend | Reply to an uploaded judgment | `requestId`, `workspaceId`, `userId`, `accepted`, `caseLaw`, `rejectionReason` | Close the request. Show the result or the rejection. |
 | `template_blueprint_proposal` | AI → backend | A template needs a blueprint | proposal for one template; a global one has `scope: "global"`, no `userId`, and the request's `fileHash` | Show it on the approval screen. Drop a global proposal whose `fileHash` no longer matches. |
 | `request_global_template_sync` | AI → backend | Every (re)connect | `requestId` | Reply `global_template_sync_response` with every published global template and the same `requestId`, even when empty. |
@@ -295,6 +297,79 @@ The clean download returns a copy; the stored version, the editor copy and
   and are deleted by the workspace purge. The backend must copy the file
   immediately into its own private, encrypted storage; the AI's copy is not a
   store, and the link is a short-lived hand-off.
+
+### Comparing draft versions (SIM-229)
+
+Status: **proposed by the AI service, needs backend and frontend sign-off**
+(SIM-229 open questions). Both events are new; no existing payload changes.
+
+#### `draft_compare_request` (backend → AI)
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `requestId` | string | yes | Idempotency key |
+| `workspaceId` | string | yes | The case; bills the summary |
+| `userId` | string | yes | Case owner |
+| `draftId` | string | yes | Echoed |
+| `left` | side | yes | The older/base version (left column) |
+| `right` | side | yes | The newer version (right column) |
+| `summarize` | bool | no, default `true` | Ask for the AI summary |
+| `timestamp` | string | no | Ignored |
+
+A side is exactly one of:
+
+- `{version, url, sha256}`: `url` is a short-lived signed link to the stored
+  .docx, read once and never stored; `sha256` (hex or base64) is required and
+  checked against the downloaded bytes;
+- `{version, content, format}`: inline text (at most 2,000,000 characters),
+  `format` `markdown` (default) or `html` (the in-app editor).
+
+`version` is an integer ≥ 0 and is echoed. Both or neither of `url` and
+`content` is `invalid_request`.
+
+#### `draft_compare_response` (AI → backend)
+
+| Field | Type | When | Meaning |
+|---|---|---|---|
+| `requestId`, `workspaceId`, `draftId` | string | always (readable ones) | Echoed |
+| `status` | `"ok"` \| `"error"` | always | |
+| `leftVersion`, `rightVersion` | int | when readable | Echoed |
+| `errorCode` | see below | `error` only | A short code, never text or a URL |
+| `errorSide` | `"left"` \| `"right"` | `error`, when one side caused it | Which version failed |
+| `blocks` | list of blocks | `ok` only | Aligned, in reading order |
+| `stats` | object | `ok` only | `insertedBlocks`, `deletedBlocks`, `changedBlocks`, `unchangedBlocks`, `insertedWords`, `deletedWords` |
+| `summaryStatus` | `"ok"` \| `"partial"` \| `"failed"` \| `"no_changes"` \| `"not_requested"` \| `"disabled"` | `ok` only | Why `summary` is present or absent |
+| `summary` | `{overview, materialChanges: [{blockIndex, category, description}]}` | `summaryStatus` `ok` / `partial` | AI summary. `blockIndex` indexes `blocks`; `category` is `parties`, `amounts`, `dates`, `reliefs`, `clause_added`, `clause_removed` or `other` |
+| `metadata` | object | only when a model was called | The usual cost block |
+
+A block: `kind` (`equal` / `changed` / `inserted` / `deleted`), `blockType`
+(`heading` / `para` / `bullet` / `number` / `table`), `level` (headings and
+lists), `leftMarker` / `rightMarker` (numbered items; display only). An
+`equal` block carries `left` only (the right is identical); `deleted` carries
+`left`; `inserted` carries `right`; `changed` carries `leftSpans` /
+`rightSpans` only, each a list of `{text, op}` with `op` `equal` / `delete`
+(left) or `equal` / `insert` (right). A side's span texts joined give its
+text. Tables come one row per line, cells joined by ` | `.
+
+`errorCode`: `invalid_request` (bad payload, or the case is deleted / pending
+deletion), `base_unreadable` (download failed, link expired, not a .docx,
+corrupt or empty), `digest_mismatch`, `too_large` (file over 25 MB, a side
+over 500,000 characters after conversion, or the answer over 900,000 bytes),
+`timeout` (past 120 s), `compare_failed`.
+
+Rules:
+
+- Always answered, success or failure. A request with no readable
+  `requestId` is logged and not answered.
+- Every answer, `error` included, is replayed to a re-send of the same
+  `requestId` for 10 minutes. A new attempt needs a new `requestId`.
+- The comparison is deterministic. Renumbering and bold/italic are not
+  changes; a moved paragraph shows as deleted plus inserted. A failed summary
+  never loses the diff: `status: ok`, `summaryStatus: failed`.
+- A stored version with open tracked changes or comments is compared as
+  stored, not refused.
+- The AI keeps nothing after the 10-minute replay window, and the workspace
+  purge erases it sooner.
 
 ### Chosen draft format (`formatLayout`, SIM-217)
 
@@ -495,6 +570,13 @@ email?, chamberAddress?}` (snake_case also read).
 - SIM-238: does `draft-review.util.ts` constrain severity per category, or
   drop an item without `applyInstruction`? Either would hide the new
   `citation` items.
+- SIM-229 (`draft_compare_*`): the backend should confirm the largest
+  .docx and inline text per side (defaults 25 MB / 500,000 characters), its
+  Socket.IO `maxHttpBufferSize` (the AI refuses an answer over 900,000 bytes
+  with `too_large`), how long it waits before showing a failure (the AI caps a
+  run at 120 s), that it always has the version's `sha256`, and the extra
+  error codes (`invalid_request`, `timeout`, `compare_failed`, `errorSide`).
+  The frontend should confirm the block shape and the stats names.
 - Could not verify from this repo: the backend's refusal handling, room names
   beyond `ai_service`, and how the backend persists `workspace:refresh`.
 
@@ -514,5 +596,6 @@ email?, chamberAddress?}` (snake_case also read).
 | 2026-12-03 | Drafting: `user_message_request` gains `advocatesOnRecord`, `advocateDirectory`, `assistingAdvocate`; `ai_response` gains `advocatesOnRecordSelected` (all additive, optional); save the pick only when the case has no list | SIM-237 |
 | 2026-12-03 | Drafting: `ai_response.draftSources` (additive, behind a flag, default off): the source of each date and amount of the draft; new `draftReview` category `unsourced_fact` (widens the enum) | SIM-239 |
 | 2026-12-03 | Drafting: the `draftReview` `citation` category widens (no shape change): judgment and section verification items of high, medium and low severity (behind a flag, default off) | SIM-238 |
+| 2026-11-30 | New `draft_compare_request` / `draft_compare_response`: compare two saved draft versions side by side, with an optional AI summary (additive, proposed) | SIM-229 |
 | 2026-11-17 | AI applies the existing `formatLayout` (also read from `draftOrigin.formatLayout`) to the draft's Word file; letterhead images must be fresh https PNG/JPEG links | SIM-217 |
 | 2026-12-03 | Open tracked changes or comments no longer refuse a revision: the AI accepts the pending changes, keeps every lawyer comment and states the count in `content` (`DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`, default on); the backend stops sending `DRAFT_HAS_OPEN_CHANGES` (code kept). No payload shape change. Backend deploys first | SIM-245 |

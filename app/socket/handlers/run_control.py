@@ -129,15 +129,16 @@ _WORK_STARTING_EVENTS = CANCELLABLE_RUN_EVENTS | frozenset(
 )
 
 #: Events that never get a run scope. The stop must not fence itself, and a
-#: compliance purge / heartbeat emits no panels. A Word-file build (SIM-216) is
-#: not part of an update: a stop must not cancel it and leave the backend
-#: without its answer.
+#: compliance purge / heartbeat emits no panels. A Word-file build (SIM-216)
+#: and a draft comparison (SIM-229) are not part of an update: a stop must not
+#: cancel them and leave the backend without its answer.
 _UNSCOPED_EVENTS = frozenset(
     {
         "workspace_stop_request",
         "workspace_deleted",
         "ai_heartbeat_ping",
         "draft_file_build_request",
+        "draft_compare_request",
     }
 )
 

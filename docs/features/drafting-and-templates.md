@@ -486,6 +486,31 @@ the workspace `advocatesOnRecord` list, the three fields on `sendMessage`,
 saving `advocatesOnRecordSelected` only when the case has no list. Frontend:
 a directory screen, "Link to my account", and an "Advocates on record"
 picker in case settings.
+10. **Compare two versions (SIM-229).** `draft_compare_request` compares
+    two saved versions of a draft and always answers
+    `draft_compare_response`: the versions aligned block by block, each
+    change highlighted word by word, counts, and an optional AI summary.
+    - Each side is a stored version by signed link (downloaded once, checked
+      against its `sha256`, read with `docx_to_draft_markdown`) or inline
+      Markdown / editor HTML. The normaliser is not run: both sides are
+      compared as written.
+    - The diff (`app/processing/draft_compare.py`) reuses the tracked-changes
+      parser, pairing and tokenizer (`app/processing/_md_diff.py`), so
+      renumbering and bold/italic are not changes, a figure is one word, and
+      a moved paragraph shows as deleted plus inserted.
+    - The summary is one metered model call over the changed blocks only
+      (route key `draft_compare_summary`, capped at
+      `DRAFT_COMPARE_SUMMARY_MAX_CHARS` and
+      `DRAFT_COMPARE_SUMMARY_TIMEOUT_SECONDS`). An item naming a figure or a
+      name absent from the block it cites is dropped. A failed summary never
+      loses the diff (`summaryStatus: failed`).
+      `DRAFT_COMPARE_SUMMARY_ENABLED=false` turns the call off.
+    - Idempotent on `requestId` (10-minute replay), capped by
+      `DRAFT_COMPARE_TIMEOUT_SECONDS` (120). A deleted case is refused and its
+      pending purge is not revoked. Stop does not cancel it.
+    - One `draft_compare status= error= side= … summary= model_called=
+      bytes= delivered= duration=` line per comparison; never draft text,
+      spans, summary text, links or digests.
 
 ## Rules and limits
 
@@ -516,6 +541,10 @@ picker in case settings.
 | The same, with `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED=false` | "…including any changes suggested by the AI. Accept or reject them in the editor, then ask again." | `draftRefusal: open_changes` with counts; no model call |
 | Pending changes cannot be accepted (SIM-245) | "I could not open the latest version…" | `draftRefusal: base_unreadable` (reason `accept_failed`); no model call |
 | Lawyer comments cannot be written into the revised file (SIM-245) | The revision, and a sentence that N comments are still only in the previous version | File delivered without them; `draft_lawyer_comments outcome=failed` |
+| Comparison of a deleted case | Compare fails | `draft_compare_response` `error` / `invalid_request`; the purge stays armed |
+| Comparison summary fails or times out | Side-by-side view without a summary | `status: ok`, `summaryStatus: failed`; the diff is complete |
+| A version's link expired or its digest does not match | Compare fails for that version | `error` / `base_unreadable` or `digest_mismatch`, with `errorSide` |
+| Latest version has open tracked changes or comments (including the AI's own suggested edits) | "…including any changes suggested by the AI. Accept or reject them in the editor, then ask again." | `draftRefusal: open_changes` with counts; no model call |
 | A tracked-changes revision rewrote most of the draft (SIM-220) | A clean new version, and one sentence saying why | Clean rebuild; `trackedChanges` absent; `reason=too_many_changes` |
 | Latest version's link expired or file unreadable | "I could not open the latest version…" | `draftRefusal: base_unreadable`; no model call |
 | Draft review times out, fails or is blocked (SIM-230) | The free-check suggestions only | `draftReview.status: partial`; the draft is delivered as usual |
@@ -539,6 +568,10 @@ picker in case settings.
 - `app/socket/handlers/chat.py` — `_handle_drafting_assistant_message`.
 - `app/socket/handlers/draft_docx_build.py` — `on_draft_docx_build_request`
   (SIM-216); `app/processing/draft_html.py` — editor HTML to draft Markdown.
+- `app/socket/handlers/draft_compare.py` — `on_draft_compare_request`
+  (SIM-229); `app/processing/draft_compare.py` — the version diff and the
+  summary checks; `app/processing/_md_diff.py` — Markdown diff helpers
+  shared with tracked changes.
 - `app/langgraph/drafting_agent.py` — suggest, ingest, profile, match,
   `handle_turn`, `_export_draft_docx`.
 - `app/langgraph/draft_review.py` — review after every draft (SIM-230);
@@ -558,12 +591,13 @@ picker in case settings.
 
 Inbound: `global_template_sync`, `global_template_sync_response`,
 `request_blueprint_proposal` (`scope: "global"`), `user_message_request`
-(drafting chat), `workspace_transferred`, `draft_file_build_request`.
+(drafting chat), `workspace_transferred`, `draft_file_build_request`,
+`draft_compare_request`.
 Outbound:
 `request_global_template_sync` (every connect),
 `template_blueprint_proposal`, `document_feature_response`
 (`drafting_assistant`), `ai_response` (with draft fields),
-`draft_file_build_response`. See
+`draft_file_build_response`, `draft_compare_response`. See
 [the socket contract](../contracts/backend-ai-socket-events.md).
 
 ### Data
@@ -639,6 +673,9 @@ Outbound:
   HTTP; fictional pages in `tests/fixtures/kanoon/`), the SIM-238 tests in
   `tests/test_draft_review.py` and the `citations*` groups of
   `tests/offline/verify_draft_revise_from_base.py` cover SIM-238.
+- `tests/test_draft_compare.py` (the diff, summary input and checks) and
+  `tests/offline/verify_draft_compare.py` (`draft_compare_request`) cover
+  version comparison (SIM-229).
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.

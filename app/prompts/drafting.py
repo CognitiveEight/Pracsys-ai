@@ -4236,3 +4236,47 @@ DRAFT:
 TASK: list every other judgment citation in the DRAFT, copied exactly, as a
 JSON array of strings.
 """.format(found=found_block, draft=(draft_markdown or "").strip())
+# ---------------------------------------------------------------- SIM-229
+# Draft version comparison: a neutral summary of what changed between two
+# saved versions. No role, case summary or participant goes into it.
+
+DRAFT_COMPARE_SUMMARY_INSTRUCTION = (
+    "You summarise the changes between two saved versions of a legal draft "
+    "for the lawyer who wrote it. You are given ONLY the blocks that changed, "
+    "each with its number, the kind of change (changed / inserted / deleted), "
+    "its text BEFORE and its text AFTER.\n"
+    "Rules:\n"
+    "- Describe the changes neutrally and briefly. Do not judge them, advise "
+    "  on them or give a legal opinion.\n"
+    "- Flag every change to: parties (a name, a party's role or description), "
+    "  amounts (any sum, rate, quantity or percentage), dates (any date, "
+    "  period or deadline), reliefs (what is prayed for or demanded), and "
+    "  clauses added or removed.\n"
+    "- Use ONLY text that appears in the changes given. Never add a fact, "
+    "  figure, name or date that is not in the block you cite. Quote figures "
+    "  and names exactly as written.\n"
+    "- Each material change cites the number of ONE block it describes as "
+    "  `blockIndex`. Category is one of: parties, amounts, dates, reliefs, "
+    "  clause_added, clause_removed, other.\n"
+    "- At most 20 material changes; leave out pure wording or punctuation "
+    "  edits that change no meaning. The overview is at most three sentences.\n"
+    "Output strict JSON ONLY, no commentary, no fences:\n"
+    "{\"overview\": \"<text>\", \"materialChanges\": [{\"blockIndex\": <int>, "
+    "\"category\": \"<category>\", \"description\": \"<text>\"}]}"
+)
+
+
+def build_draft_compare_summary_prompt(changes: str) -> str:
+    """User prompt for the comparison summary.
+
+    ``changes`` is the listing from ``draft_compare.summary_input`` (changed
+    blocks only, each headed ``[BLOCK n]``).
+    """
+    return f"""CHANGES BETWEEN THE TWO VERSIONS (only blocks that changed):
+
+{changes or "(no changes)"}
+
+Summarise these changes per your instructions.
+OUTPUT — strict JSON object only:
+{{"overview": "...", "materialChanges": [{{"blockIndex": 0, "category": "amounts", "description": "..."}}]}}
+"""

@@ -415,6 +415,19 @@ class Settings(BaseSettings):
     # as base_unreadable.
     draft_base_download_timeout_seconds: float = 30.0
     draft_base_max_bytes: int = 25 * 1024 * 1024
+    # SIM-229: comparing two saved draft versions (draft_compare_request).
+    # Each side is read with the two draft_base_* limits above; past the run
+    # cap the backend is answered `timeout`. Text over the per-side cap (after
+    # conversion) and an answer over the response cap are refused `too_large`.
+    draft_compare_timeout_seconds: int = 120
+    draft_compare_max_chars: int = 500_000
+    draft_compare_max_response_bytes: int = 900_000
+    # The optional AI summary of the changes: one metered model call over the
+    # changed blocks only (route key draft_compare_summary). Off: the diff is
+    # still answered, with summaryStatus "disabled".
+    draft_compare_summary_enabled: bool = True
+    draft_compare_summary_max_chars: int = 60_000
+    draft_compare_summary_timeout_seconds: int = 60
     # SIM-220: return a revision as the lawyer's own file with the AI's edits
     # written as Word tracked changes (author "SimplerToday AI", the shared
     # contract name AI_AUTHOR in docx_review_state; SIM-234). Off: the

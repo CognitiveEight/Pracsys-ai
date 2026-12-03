@@ -38,6 +38,7 @@ from app.socket.handlers import (
     UserFactsMixin,
     DocxExportMixin,
     DraftDocxBuildMixin,
+    DraftCompareMixin,
     TemplateSyncMixin,
     KnowledgeBaseMixin,
     WorkspaceMetadataMixin,
@@ -73,6 +74,7 @@ class SocketEventHandler(
     UserFactsMixin,
     DocxExportMixin,
     DraftDocxBuildMixin,
+    DraftCompareMixin,
     TemplateSyncMixin,
     KnowledgeBaseMixin,
     WorkspaceMetadataMixin,
@@ -390,6 +392,11 @@ class SocketEventHandler(
         # swallowed in flight and answered from `response` for 10 minutes.
         # Keyed by workspace_id so the purge sweep erases it (links included).
         self._draft_docx_build_requests: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # --- draft_compare_request (see handlers/draft_compare.py, SIM-229)
+        # workspace_id -> {requestId: {status, ts, response}}, as above. The
+        # cached response holds draft text: keyed by workspace_id so the purge
+        # sweep erases it.
+        self._draft_compare_requests: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._register_default_handlers()
 
     def set_graph_store(self, store) -> None:
@@ -466,6 +473,8 @@ class SocketEventHandler(
         self.register(
             "draft_file_build_request", self.on_draft_docx_build_request
         )
+        # Drafting Assistant — compare two saved draft versions (SIM-229).
+        self.register("draft_compare_request", self.on_draft_compare_request)
         # Drafting Assistant — an admin's global template draft needs profiling
         # (upload or "Re-profile"); the AI emits a blueprint proposal.
         self.register(

@@ -98,7 +98,7 @@ running totals `totalInputTokens` … `totalServicePrice` (same names with a
 
 | Event | Payload (source) | Idempotency | Handler | Notes |
 |---|---|---|---|---|
-| `user_message_request` | `content: str`, `chat_type: str`, `timestamp: str`, `conversation_history: [{role: "USER" \| "AI", content: str}]`, `workspaceId?`, `userId?`, `chatId?: str`, `attachment?: {url: str, fileName?: str, mimeType?: str}`, `askedBy?: {userId: str, name?: str}`, `actionableId?`, `source?`, `suggestedDraftId?`, `suggestionTitle?`, `suggestionDescription?`, `templateId?`, `templateUrl?`, `templateOriginalName?`, `templateMimeType?`, `draftMode?: str`, `formatLayout?: any`, `draftId?: str`, `baseVersion?: int`, `baseDocumentUrl?: str` (SIM-219), `draftOrigin?: any` (only `draftOrigin.formatLayout` is read; SIM-217) (`UserMessageRequestPayload`; aliases accepted) | none | `on_user_message_request`, `handlers/chat.py` | Replies with `ai_response`. Fenced, never cancelled by a stop. `askedBy` present only for a non-owner |
+| `user_message_request` | `content: str`, `chat_type: str`, `timestamp: str`, `conversation_history: [{role: "USER" \| "AI", content: str}]`, `workspaceId?`, `userId?`, `chatId?: str`, `attachment?: {url: str, fileName?: str, mimeType?: str}`, `askedBy?: {userId: str, name?: str}`, `actionableId?`, `source?`, `suggestedDraftId?`, `suggestionTitle?`, `suggestionDescription?`, `templateId?`, `templateUrl?`, `templateOriginalName?`, `templateMimeType?`, `draftMode?: str`, `formatLayout?: any`, `draftId?: str`, `baseVersion?: int`, `baseDocumentUrl?: str` (SIM-219), `draftOrigin?: any` (only `draftOrigin.formatLayout` is read; SIM-217), `advocatesOnRecord?: [Advocate]`, `advocateDirectory?: [Advocate]`, `assistingAdvocate?: Advocate` (SIM-237; `AdvocatePayload`) (`UserMessageRequestPayload`; aliases accepted) | none | `on_user_message_request`, `handlers/chat.py` | Replies with `ai_response`. Fenced, never cancelled by a stop. `askedBy` present only for a non-owner |
 | `probing_prompts_request` | reads `workspaceId`, `userId`, `chatId`, `chatType`, `viewType`, `actionableId`, `maxPrompts`, `timestamp`, `lastUserMessage`, `lastAiResponse`, `conversationHistory` (snake_case aliases accepted) | none; responses throttled per workspace | `on_probing_prompts_request`, `handlers/chat.py` | Polled by the frontend; logs at DEBUG. No Pydantic model |
 
 ### Panel feedback and edits
@@ -143,7 +143,7 @@ delivery and never raises.
 |---|---|---|---|
 | `document_feature_response` | `featureType: str`, `workspaceId: str`, `userId: str`, `payload: object`, `metadata: Usage metadata` (envelope built in `_emit_document_feature`, `handlers/chat.py`) | `_emit_document_feature` and a few direct emits in `workspace_events.py`, `document_reload.py`, `run_control.py`, `objective_change.py` | The only event that clears a panel loader. Undelivered envelopes are buffered per `(workspaceId, featureType)` and re-sent on reconnect. Ingestion failure sends `{featureType: "document_assessments", workspaceId, userId, error: str, metadata}` |
 | `workspace:refresh` | `workspaceId: str`, `featureTypes: [str]`, `reason: str`, `refreshId: str`, `timestamp: str`, `userId?: str` (`_emit_workspace_refresh`, `handlers/objective_change.py`) | `_emit_workspace_refresh` | Arms one frontend loader per `featureTypes` entry. Each one needs a terminal `document_feature_response` |
-| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230; `inDocument?: bool`, SIM-234) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
+| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230; `inDocument?: bool`, SIM-234), `advocatesOnRecordSelected?: [str]` (SIM-237) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
 | `probing_prompts_response` | `workspaceId`, `userId`, `actionableId`, `chatId`, `chatType`, `viewType` (echoed), `prompts: [str]`, `timestamp?` (echoed), `metadata?: Usage metadata` (built in `_handle_probing_prompts_request`, `handlers/chat.py`) | `handlers/chat.py` | Throttled per workspace (`PROBING_THROTTLE_SECONDS`) |
 | `applicable_law_relevance_response` | `workspaceId: str`, `userId: str`, `law: object`, `requestId?: str` (`handlers/law_relevance.py`) | `handlers/law_relevance.py` | Sent after a `document_feature_response` with `featureType: "applicable_law_relevance"` carrying the same body |
 | `case_law_document_response` | `workspaceId: str`, `userId: str`, `accepted: bool`, `requestId?: str`, `caseLaw?: {citation?, court?, summary?, referenceUrl?, referenceName?: str, relevance: "High" \| "Medium" \| "Low"}`, `rejectionReason?: str` (`CaseLawDocumentResponse`) | `handlers/case_laws.py` | Echoes `requestId` |
@@ -217,6 +217,22 @@ Editor" instead of the card when it is true; the backend must pass it through
 its review sanitiser. Meaning change: `draftRefusal.comments` counts non-AI
 comments only, because the AI's own review comments are not open review state
 (the "open changes" rule in `docs/contracts/backend-ai-socket-events.md`).
+
+SIM-237 adds three optional `user_message_request` fields and one
+`ai_response` field (additive; `ADVOCATE_PROFILE_FILL_ENABLED`, default true).
+`Advocate` (`AdvocatePayload` in `app/socket/schemas.py`) is
+`{advocateId, name?, enrolmentNumber?, barCouncilState?, designation?,
+mobile?, email?, chamberAddress?}`; a malformed entry is dropped, never a
+validation error. `advocatesOnRecord` is the case's ordered list (entry 1 is
+the main lawyer); `advocateDirectory` comes only when there is no list and
+drives one "Which advocate(s)…" open question per drafting session (`id:
+"advocates_on_record"`); `assistingAdvocate` is the sender's own entry and
+fills junior slots only. `advocatesOnRecordSelected` carries the directory
+ids picked in chat, only when the sender may change the case; the backend
+saves it only when the case has no list. The fill is deterministic
+(`app/processing/advocate_fill.py`); values reach no model, log or store.
+Full rules: "Advocates on record" in
+`docs/contracts/backend-ai-socket-events.md`.
 
 ## Not fully typed
 

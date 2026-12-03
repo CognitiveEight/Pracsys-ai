@@ -30,6 +30,7 @@ import contextvars
 import hashlib
 import json
 import re
+import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ from app.prompts.drafting import (
     DRAFT_TRANSLATE_INSTRUCTION,
     DRAFTING_CHAT_INSTRUCTION,
     DRAFTING_ROUTER_INSTRUCTION,
+    PROFILE_TOKEN_INSTRUCTION,
     QUESTION_DEDUP_INSTRUCTION,
     SUGGESTED_DRAFTS_INSTRUCTION,
     TEMPLATE_APPLICABILITY_INSTRUCTION,
@@ -78,6 +80,7 @@ from app.prompts.drafting import (
     infer_document_class,
 )
 from app.core.roles import DEFAULT_WORKSPACE_ROLE
+from app.processing import advocate_fill as adv
 from app.processing.draft_format import select_format_layout, without_image_links
 from app.processing.draft_markdown import (
     count_placeholders,
@@ -120,6 +123,91 @@ _CLASSIFY_CONTENT_CHARS = 4000
 _TURN_REVISION_BASE: ContextVar[Optional[Tuple[bytes, str]]] = ContextVar(
     "drafting_turn_revision_base", default=None
 )
+# SIM-237: the advocates of the current turn (validated request fields, the
+# list used, the session's pick). Set and reset in handle_turn; never stored.
+# Only the picked directory ids and one flag go into the drafting session.
+_TURN_ADVOCATES: ContextVar[Optional[adv.TurnAdvocates]] = ContextVar(
+    "drafting_turn_advocates", default=None
+)
+ADVOCATE_SELECTION_KEY = "advocates_on_record_selection"
+ADVOCATE_ASKED_KEY = "advocates_question_asked"
+
+
+def _advocate_fill_enabled() -> bool:
+    from app.core.config import settings
+
+    return bool(getattr(settings, "advocate_profile_fill_enabled", True))
+
+
+def _turn_advocate_ctx() -> Optional[adv.AdvocateContext]:
+    turn = _TURN_ADVOCATES.get()
+    return turn.ctx if turn is not None else None
+
+
+def _mask_turn(text: Optional[str]) -> Optional[str]:
+    """SIM-237: the turn's advocate values in ``text`` become fixed tokens."""
+    turn = _TURN_ADVOCATES.get()
+    if turn is None or turn.ctx is None or not text:
+        return text
+    started = time.perf_counter()
+    out, count = adv.mask_count(text, turn.ctx)
+    turn.masked += count
+    turn.ms += (time.perf_counter() - started) * 1000
+    return out
+
+
+def _unmask_turn(text: Optional[str]) -> Optional[str]:
+    """SIM-237: restore the turn's tokens in model output before it is kept."""
+    turn = _TURN_ADVOCATES.get()
+    if turn is None or turn.ctx is None or not text or "{{" not in text:
+        return text
+    out, count = adv.unmask_count(text, turn.ctx)
+    turn.stats.tokens_restored += count
+    return out
+
+
+def _mask_values(values: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A copy of ``values`` with every string value masked (gathered facts)."""
+    if not isinstance(values, dict):
+        return {}
+    if _turn_advocate_ctx() is None:
+        return values
+    return {k: _mask_turn(v) if isinstance(v, str) else v for k, v in values.items()}
+
+
+def _with_token_instruction(prompt: str) -> str:
+    """Add PROFILE_TOKEN_INSTRUCTION only when the prompt carries a token."""
+    if _turn_advocate_ctx() is None or not adv.has_token(prompt):
+        return prompt
+    return "{}\n\n{}".format(prompt, PROFILE_TOKEN_INSTRUCTION)
+
+
+def _advocate_review_kwargs(variables: Any) -> Dict[str, Any]:
+    """SIM-237: the review's ``profile_filled_keys``/``mask``/``unmask``, or
+    nothing (so the review call is unchanged without advocates)."""
+    ctx = _turn_advocate_ctx()
+    if ctx is None:
+        return {}
+    return {
+        "profile_filled_keys": adv.covered_variable_keys(variables or [], ctx),
+        "mask": lambda text: _mask_turn(text) or "",
+        "unmask": lambda text: _unmask_turn(text) or "",
+    }
+
+
+def _fill_advocates(markdown: str) -> str:
+    """SIM-237: restore tokens and fill advocate slots (identity without
+    advocates). Idempotent, so it runs again after every model pass."""
+    turn = _TURN_ADVOCATES.get()
+    if turn is None or turn.ctx is None or not markdown:
+        return markdown
+    started = time.perf_counter()
+    out, stats = adv.fill_markdown(markdown, turn.ctx)
+    turn.stats.add(stats)
+    turn.ms += (time.perf_counter() - started) * 1000
+    return out
+
+
 # Added to the revision prompt only when the result is delivered as tracked
 # changes: every character the model rewrites becomes a suggested change.
 TRACKED_REVISION_VERBATIM_INSTRUCTION = (
@@ -4374,6 +4462,7 @@ class DraftingAgent:
         started from a global template keeps reading the version it began on.
         """
         base_token = _TURN_REVISION_BASE.set(None)
+        advocates_token = _TURN_ADVOCATES.set(None)
         token = _TURN_FORMAT_LAYOUT.set(None)
         try:
             with version_pins():
@@ -4385,6 +4474,8 @@ class DraftingAgent:
                 )
         finally:
             _TURN_FORMAT_LAYOUT.reset(token)
+            # SIM-237: the advocates never outlive the turn (stop, error or not).
+            _TURN_ADVOCATES.reset(advocates_token)
             _TURN_REVISION_BASE.reset(base_token)
 
     async def _handle_turn(
@@ -4415,6 +4506,21 @@ class DraftingAgent:
         session_state = await self._load_session_state(
             workspace_id=workspace_id, actionable_id=actionable_id
         )
+
+        # SIM-237: this turn's advocates (validated, turn-local). From here on
+        # the lawyer's message and the replayed history reach every prompt
+        # masked; the raw message is kept only to read an advocate pick.
+        turn_advocates = self._begin_turn_advocates(request_fields, session_state)
+        _TURN_ADVOCATES.set(turn_advocates)
+        if turn_advocates is not None and turn_advocates.ctx is not None:
+            turn_advocates.answer_text = user_message or ""
+            user_message = _mask_turn(user_message or "") or ""
+            conversation_history = [
+                {**h, "content": _mask_turn(h.get("content"))}
+                if isinstance(h, dict) and isinstance(h.get("content"), str)
+                else h
+                for h in (conversation_history or [])
+            ]
 
         # SIM-217: the chosen format rides on every drafting message (top
         # level or inside draftOrigin). A turn that omits it keeps the
@@ -4859,6 +4965,12 @@ class DraftingAgent:
         # next turn (BE only wants isDraft=true on the actual delivery turn).
         is_draft_delivery = bool(session_state.pop("_draft_just_delivered", False))
 
+        # SIM-237: no token is ever stored; the pick and the asked flag carry
+        # over even when a kickoff rebuilt the session; one summary line.
+        self._finish_turn_advocates(
+            session_state, turn_advocates, delivered=is_draft_delivery
+        )
+
         # Pick up any numbered menu the assistant just emitted so the
         # NEXT turn can interpret short replies in context. We always
         # refresh this field from the new assistant message — when the
@@ -4911,7 +5023,7 @@ class DraftingAgent:
             if adopted_base_chars is not None and is_draft_delivery:
                 draft_document["baseVersion"] = _as_int(base_version)
 
-        return {
+        result = {
             "content": session_state.get("last_assistant_message") or "",
             "draftStatus": session_state.get("draft_status") or "gathering_info",
             "openQuestions": list(session_state.get("open_questions") or []),
@@ -4921,6 +5033,16 @@ class DraftingAgent:
             "isDraft": is_draft_delivery,
             "session_state": session_state,
         }
+        if turn_advocates is not None:
+            # SIM-237: the chat pick, for the backend to save to the case
+            # (the handler sends it only when the asker may edit the case).
+            if turn_advocates.selected_ids:
+                result["advocatesOnRecordSelected"] = list(turn_advocates.selected_ids)
+            # Internal (never emitted): masks the drafting chips' prompt.
+            ctx = turn_advocates.ctx
+            if ctx is not None:
+                result["advocateMask"] = lambda text, _ctx=ctx: adv.mask(text, _ctx)
+        return result
 
     async def _adopt_revision_base(
         self,
@@ -5147,6 +5269,230 @@ class DraftingAgent:
         )
 
     # ------------------------------------------------------------------ helpers
+
+    # ------------------------------------------------------------- advocates
+
+    @staticmethod
+    def _begin_turn_advocates(
+        request_fields: Dict[str, Any], session_state: Optional[Dict[str, Any]]
+    ) -> Optional[adv.TurnAdvocates]:
+        """SIM-237: the turn's advocate state, or None (flag off / nothing).
+
+        The list used (design §1): a non-empty ``advocatesOnRecord``, else
+        the session's picked directory ids resolved against this turn's
+        directory, else none. Never a fallback to ``assistingAdvocate``.
+        """
+        if not _advocate_fill_enabled():
+            return None
+        raw = adv.context_from_request(request_fields)
+        session = session_state or {}
+        stored = session.get(ADVOCATE_SELECTION_KEY)
+        selection = [
+            str(x) for x in (stored if isinstance(stored, list) else [])
+            if isinstance(x, (str, int)) and not isinstance(x, bool)
+        ]
+        asked = bool(session.get(ADVOCATE_ASKED_KEY))
+        if raw is None and not selection and not asked:
+            return None
+        return adv.TurnAdvocates(
+            raw=raw,
+            ctx=adv.resolve_on_record(raw, selection),
+            selection=selection,
+            asked=asked,
+            mutations_allowed=bool((request_fields or {}).get("mutationsAllowed", True)),
+        )
+
+    @staticmethod
+    def _finish_turn_advocates(
+        session_state: Dict[str, Any],
+        turn: Optional[adv.TurnAdvocates],
+        *,
+        delivered: bool,
+    ) -> None:
+        """Unmask what the turn stores, carry the two session keys, add the
+        reply notice and write the one ``advocate_fill`` line (counts only)."""
+        if turn is not None and turn.ctx is not None:
+            for key in ("last_assistant_message", "draft_title", "suggestion_title",
+                        "last_draft_markdown"):
+                if isinstance(session_state.get(key), str):
+                    session_state[key] = _unmask_turn(session_state[key])
+            gathered = session_state.get("gathered_facts")
+            if isinstance(gathered, dict):
+                session_state["gathered_facts"] = {
+                    k: _unmask_turn(v) if isinstance(v, str) else v
+                    for k, v in gathered.items()
+                }
+            questions = session_state.get("open_questions")
+            if isinstance(questions, list):
+                session_state["open_questions"] = [
+                    {**q, "label": _unmask_turn(q.get("label"))}
+                    if isinstance(q, dict) and isinstance(q.get("label"), str) else q
+                    for q in questions
+                ]
+            doc = session_state.get("last_draft_document")
+            if isinstance(doc, dict):
+                for key in ("title", "content"):
+                    if isinstance(doc.get(key), str):
+                        doc[key] = _unmask_turn(doc[key])
+        if turn is not None:
+            if turn.selection:
+                session_state[ADVOCATE_SELECTION_KEY] = list(turn.selection)
+            if turn.asked:
+                session_state[ADVOCATE_ASKED_KEY] = True
+            if turn.notice:
+                message = (session_state.get("last_assistant_message") or "").rstrip()
+                session_state["last_assistant_message"] = (
+                    "{}\n\n{}".format(message, turn.notice) if message else turn.notice
+                )
+        asked_now = bool(turn is not None and turn.asked_now)
+        if not (delivered or asked_now):
+            return
+        ctx = turn.ctx if turn is not None else None
+        stats = turn.stats if turn is not None else adv.FillStats()
+        logger.info(
+            "advocate_fill enabled={} on_record={} directory={} assisting={} asked={} "
+            "selected={} filled={} tokens_restored={} docx_filled={} excluded={} "
+            "unmatched_advocate={} masked={} ms={}",
+            1 if _advocate_fill_enabled() else 0,
+            len(ctx.on_record) if ctx is not None else 0,
+            len(ctx.directory) if ctx is not None else 0,
+            1 if ctx is not None and ctx.assisting is not None else 0,
+            1 if asked_now else 0,
+            turn.outcome if turn is not None else "none",
+            stats.filled,
+            stats.tokens_restored,
+            turn.docx_filled if turn is not None else 0,
+            stats.excluded,
+            stats.unmatched_advocate,
+            turn.masked if turn is not None else 0,
+            int(turn.ms) if turn is not None else 0,
+        )
+
+    @staticmethod
+    def _advocate_kickoff_questions(
+        open_qs: List[Dict[str, Any]],
+        variables: Any,
+        *,
+        has_template: bool,
+    ) -> "tuple[List[Dict[str, Any]], bool]":
+        """SIM-237 kickoff (design §5): drop the per-variable advocate
+        questions and, once per session, add the one "which advocates"
+        question. Runs after the question de-dup, so no name reaches a model.
+
+        Returns ``(open_qs, asked_now)``. Identity without advocates.
+        """
+        turn = _TURN_ADVOCATES.get()
+        if turn is None or turn.ctx is None:
+            return open_qs, False
+        ctx = turn.ctx
+        directory_route = not ctx.on_record and bool(ctx.directory)
+        main_slots = ("onrecord", "senior", "aor")
+        kept: List[Dict[str, Any]] = []
+        has_main_slot = False
+        for q in open_qs or []:
+            if adv.is_advocate_question(q):
+                continue
+            slot = adv.question_slot(q)
+            if slot is None:
+                kept.append(q)
+                continue
+            if slot.who in main_slots:
+                has_main_slot = True
+            if adv.resolve_slot(slot, ctx) is not None:
+                continue  # covered by the list or the asker's own entry
+            if directory_route and slot.who in main_slots:
+                continue  # the one advocate question replaces it
+            kept.append(q)
+        for var in variables or []:
+            slot = adv.variable_slot(var)
+            if slot is not None and slot.who in main_slots:
+                has_main_slot = True
+        asked_now = False
+        if directory_route and not turn.asked and (has_main_slot or not has_template):
+            kept.append(adv.advocate_question(ctx.directory))
+            turn.asked = True
+            turn.asked_now = True
+            asked_now = True
+        return kept, asked_now
+
+    @staticmethod
+    def _append_advocate_question(message: str) -> str:
+        """The fixed question sentence and the numbered directory, in code."""
+        ctx = _turn_advocate_ctx()
+        if ctx is None:
+            return message
+        block = "\n".join(
+            [adv.ADVOCATE_QUESTION_SENTENCE, ""] + adv.directory_lines(ctx.directory)
+        )
+        if (message or "").strip():
+            return "{}\n\n{}".format(message.rstrip(), block)
+        return block
+
+    @staticmethod
+    def _apply_advocate_answer() -> "tuple[bool, bool]":
+        """SIM-237 answer turn: read the pick in code. ``(picked, consumed)``.
+
+        ``consumed`` is true when the reply was only a pick or a skip, so the
+        answer mapper (a model) is not called for it. A skip or an unclear
+        reply closes the question for the session; slots stay placeholders.
+        """
+        turn = _TURN_ADVOCATES.get()
+        if turn is None:
+            return False, False
+        text = turn.answer_text or ""
+        directory = turn.raw.directory if turn.raw is not None else ()
+        ids, status = adv.parse_advocate_answer(text, directory)
+        consumed = adv.parse_consumes_message(text)
+        turn.asked = True
+        if status == "ok" and ids:
+            turn.selected_ids = list(ids)
+            turn.ctx = adv.resolve_on_record(turn.raw, ids)
+            if turn.mutations_allowed:
+                turn.selection = list(ids)  # kept for the session
+                turn.outcome = "ok"
+            else:
+                # A view collaborator's pick fills this turn's draft only.
+                turn.outcome = "view"
+                turn.notice = adv.ADVOCATE_VIEW_ONLY_NOTICE
+            return True, consumed
+        turn.outcome = status if status in ("skip", "unclear") else "unclear"
+        turn.notice = adv.ADVOCATE_SKIPPED_NOTICE
+        return False, consumed
+
+    async def _advocate_docx_pass(
+        self, docx_bytes: Optional[bytes], *, route: str
+    ) -> Optional[bytes]:
+        """SIM-237 (design §8): fill the template's own advocate placeholders
+        (headers and footers included) and restore any token a model left in
+        the file. Never a ``block``; never on ``defaults`` or tracked
+        revisions. A failure keeps the bytes and logs one count-only line."""
+        turn = _TURN_ADVOCATES.get()
+        if (
+            turn is None or turn.ctx is None or not docx_bytes or route == "defaults"
+            or not _advocate_fill_enabled()
+        ):
+            return docx_bytes
+        ctx = turn.ctx
+
+        def _run(data: bytes) -> "tuple[bytes, int]":
+            from app.processing.docx_template_filler import extract_placeholders, fill_template
+
+            values = adv.docx_values(extract_placeholders(data), ctx)
+            if not values:
+                return data, 0
+            return fill_template(data, values), len(values)
+
+        try:
+            out, filled = await asyncio.to_thread(_run, docx_bytes)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "advocate_fill docx pass failed route={} error={}", route, type(exc).__name__
+            )
+            return docx_bytes
+        turn.docx_filled += filled
+        return out
 
     async def _load_session_state(
         self, *, workspace_id: str, actionable_id: str
@@ -5581,6 +5927,12 @@ class DraftingAgent:
                 # Reference & Date' vs separate 'Reference Number' + 'Date').
                 if open_qs:
                     open_qs = await self._dedup_kickoff_questions(open_qs)
+                # SIM-237: after the de-dup (a model), so the directory's
+                # names never reach it. Covered advocate variables are not
+                # asked; without a case list, one question replaces them.
+                open_qs, advocate_asked = self._advocate_kickoff_questions(
+                    open_qs, registry_vars, has_template=True
+                )
                 # Present the COMPLETE question set as ONE grouped, numbered
                 # Critical/Important/Optional list — so the lawyer answers
                 # everything in a single round. The deterministic block (built
@@ -5588,9 +5940,16 @@ class DraftingAgent:
                 # question list, guaranteeing the chat matches the structured
                 # inputs and that coverage-added fields are never relegated to a
                 # confusing trailing addendum.
-                if open_qs:
+                listed_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
+                if listed_qs:
                     message = self._merge_full_questions_into_message(
-                        message, open_qs, draft_title
+                        message, listed_qs, draft_title
+                    )
+                if advocate_asked:
+                    message = self._append_advocate_question(
+                        message
+                        or "I have initiated the drafting of {} based on the present "
+                        "case context.".format(draft_title)
                     )
 
             if not message:
@@ -5726,6 +6085,13 @@ class DraftingAgent:
         # but nothing fit.
         if no_match_prefix:
             message = f"{no_match_prefix}\n\n{message}"
+        # SIM-237: a draft without a template may get an advocate block, so
+        # with no case list the one advocate question is asked here too.
+        open_qs, advocate_asked = self._advocate_kickoff_questions(
+            open_qs, [], has_template=False
+        )
+        if advocate_asked:
+            message = self._append_advocate_question(message)
 
         return {
             "source": source or "blank",
@@ -5782,8 +6148,18 @@ class DraftingAgent:
         # An answer the lawyer defers ("to be confirmed", "pending") comes
         # back as DEFERRED_ANSWER and is stored as a `<Title>` placeholder:
         # the question is settled, and the render keeps the gap visible.
+        # SIM-237: the "which advocates" answer is read in code first and the
+        # question is taken out of the mapper's list (the mapper is a model;
+        # the message it gets is masked). Asked once: any reply closes it.
+        advocate_answered = False
+        advocate_consumed = False
+        if any(adv.is_advocate_question(q) for q in open_qs):
+            open_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
+            advocate_answered, advocate_consumed = self._apply_advocate_answer()
+            advocate_answered = advocate_answered or advocate_consumed
+
         deferred_count = 0
-        if open_qs and (user_message or "").strip():
+        if open_qs and (user_message or "").strip() and not advocate_consumed:
             mapping = await self._map_answers_to_questions(
                 user_message=user_message,
                 open_questions=open_qs,
@@ -5796,10 +6172,11 @@ class DraftingAgent:
                     gathered[qid] = self._deferred_placeholder(labels[qid], qid)
                     deferred_count += 1
                 else:
-                    gathered[qid] = value
+                    # Stored state is never masked.
+                    gathered[qid] = _unmask_turn(value)
         # Remaining open questions are those not in `gathered`.
         remaining = [q for q in open_qs if not gathered.get(q.get("id"))]
-        gathered_anything_new = gathered != gathered_before
+        gathered_anything_new = gathered != gathered_before or advocate_answered
         session_state["gathered_facts"] = gathered
         session_state["open_questions"] = remaining
 
@@ -7047,7 +7424,11 @@ class DraftingAgent:
         draft_status = (session_state.get("draft_status") or "").strip()
         draft_title = (session_state.get("draft_title") or "").strip()
         last_draft_md = (session_state.get("last_draft_markdown") or "")
-        last_draft_preview = last_draft_md.strip()[:400] if last_draft_md else ""
+        # SIM-237: masked before the cut, so no advocate value (or half of
+        # one) reaches the router; the message and history are masked already.
+        last_draft_preview = (
+            (_mask_turn(last_draft_md) or "").strip()[:400] if last_draft_md else ""
+        )
         pending_menu = list(session_state.get("last_offered_options") or [])
         gathered_keys = list((session_state.get("gathered_facts") or {}).keys())
         template_id = session_state.get("template_id")
@@ -7494,9 +7875,11 @@ OUTPUT FORMAT:
         prompt = build_draft_translate_prompt(
             role=role,
             case_summary=case_summary,
-            draft_markdown=source_markdown,
+            # SIM-237: advocate values travel as tokens; restored below.
+            draft_markdown=_mask_turn(source_markdown) or "",
             target_language=target,
         )
+        prompt = _with_token_instruction(prompt)
         try:
             # Same long-form path as draft render (64k ceiling, thinking_level
             # LOW, auto-continuation) — a translated long rejoinder needs the
@@ -7549,6 +7932,9 @@ OUTPUT FORMAT:
         new_title = f"{base_title_clean} [{target}]"
 
         translated = normalize_if_enabled(translated)
+        # SIM-237: restore the tokens and fill any advocate slot (English
+        # labels only; a translated label is left for the lawyer).
+        translated = _fill_advocates(translated)
         # Translated drafts get their own DOCX export too.
         translate_user_id = (
             session_state.get("user_id") or case_context.get("user_id") or ""
@@ -7855,6 +8241,7 @@ OUTPUT FORMAT:
             template_text=template_text,
             lawyer_instructions=lawyer_instructions,
         )
+        prompt = _with_token_instruction(prompt)
         logger.info(
             "Template diff LLM call — template_text={} chars, markdown={} chars",
             len(template_text), len(markdown or ""),
@@ -8045,6 +8432,7 @@ OUTPUT FORMAT:
             placeholders=prompt_placeholders,
             lawyer_instructions=lawyer_instructions,
         )
+        prompt = _with_token_instruction(prompt)
         try:
             raw = await gemini_client.generate(
                 prompt,
@@ -8110,7 +8498,9 @@ OUTPUT FORMAT:
         except Exception as exc:
             logger.opt(exception=exc).warning("template_fill could not read the template")
             return None
-        prompt = build_template_map_fill_prompt(template_map=tmap_text, draft_markdown=markdown)
+        prompt = _with_token_instruction(
+            build_template_map_fill_prompt(template_map=tmap_text, draft_markdown=markdown)
+        )
         raw = await gemini_client.generate_longform(
             prompt,
             system_instruction=TEMPLATE_MAP_FILL_INSTRUCTION,
@@ -8353,6 +8743,10 @@ OUTPUT FORMAT:
             # a template draft keeps the template's page layout (SIM-226).
             # A failure ships the unformatted file.
             docx_bytes = await self._apply_chosen_format(docx_bytes, route=path_used)
+            # SIM-237: the advocates on record in the template's own headers
+            # and footers (and any token a template model left), before
+            # SIM-234's comments so a filled slot never gets a comment.
+            docx_bytes = await self._advocate_docx_pass(docx_bytes, route=path_used)
             if finalize_docx is not None and docx_bytes:
                 docx_bytes = await finalize_docx(docx_bytes)
 
@@ -8468,11 +8862,19 @@ OUTPUT FORMAT:
         docx_bytes: Optional[bytes] = None
         path_used = chosen_path
 
+        # SIM-237: the template routes send the draft to a model. It goes
+        # masked; a token the model writes into the file is restored by the
+        # advocate pass in _export_draft_docx. Identity without advocates
+        # (always, for draft_file_build_request).
+        model_markdown = _mask_turn(markdown) or ""
+        model_facts = _mask_values(gathered_facts or {})
+        model_instructions = _mask_turn(lawyer_instructions)
+
         # SIM-204: write the draft into the template paragraph by
         # paragraph (every edit keeps that paragraph's own format). Any
         # failure falls through to the llm_diff chain below.
         if chosen_path == "llm_diff" and getattr(_settings, "template_fill_v2", False):
-            docx_bytes = await self._template_map_fill(markdown, template_docx_bytes)
+            docx_bytes = await self._template_map_fill(model_markdown, template_docx_bytes)
             if docx_bytes is not None:
                 path_used = "template_fill"
 
@@ -8492,12 +8894,12 @@ OUTPUT FORMAT:
 
                 diff = await self._extract_template_diff(
                     template_docx_bytes=template_docx_bytes,
-                    markdown=markdown,
+                    markdown=model_markdown,
                     role=role or DEFAULT_WORKSPACE_ROLE,
                     case_summary=case_summary or "",
                     case_facts_brief=case_facts_brief or "",
-                    gathered_facts=gathered_facts or {},
-                    lawyer_instructions=lawyer_instructions,
+                    gathered_facts=model_facts,
+                    lawyer_instructions=model_instructions,
                 )
                 if diff and (diff.get("text_edits")
                              or diff.get("keep_sections")):
@@ -8539,14 +8941,14 @@ OUTPUT FORMAT:
             # didn't produce a result.
             if docx_bytes is None and not lost_structure:
                 docx_bytes = await self._fallback_heuristic_fill(
-                    markdown=markdown,
+                    markdown=model_markdown,
                     template_docx_bytes=template_docx_bytes,
                     template_id=template_id,
                     role=role,
                     case_summary=case_summary,
                     case_facts_brief=case_facts_brief,
-                    gathered_facts=gathered_facts,
-                    lawyer_instructions=lawyer_instructions,
+                    gathered_facts=model_facts,
+                    lawyer_instructions=model_instructions,
                 )
                 if docx_bytes is not None:
                     path_used = "heuristic_fill"
@@ -8936,18 +9338,22 @@ OUTPUT FORMAT:
         new_version = prev_version + 1
         session_state["draft_status"] = "revising" if mode == "revision" else "ready"
 
+        # SIM-237: advocates' values reach the render only as tokens (the
+        # previous draft or revision base, gathered values, the lawyer's
+        # words); the slot-label instruction carries labels, never values.
+        advocate_ctx = _turn_advocate_ctx()
         prompt = build_draft_render_prompt(
             role=role,
             case_summary=case_summary,
             case_facts_brief=case_facts,
             template_name=template_name,
             template_text=template_text,
-            gathered_facts_json=json.dumps(gathered, ensure_ascii=False),
+            gathered_facts_json=json.dumps(_mask_values(gathered), ensure_ascii=False),
             draft_title=draft_title,
-            lawyer_instructions=lawyer_instructions,
+            lawyer_instructions=_mask_turn(lawyer_instructions),
             mode=mode,
-            previous_draft_markdown=session_state.get("last_draft_markdown") or None,
-            revision_instruction=revision_instruction,
+            previous_draft_markdown=_mask_turn(session_state.get("last_draft_markdown")) or None,
+            revision_instruction=_mask_turn(revision_instruction),
             template_tone=template_tone or None,
             filing_context=filing_context or None,
             draft_depth=draft_depth or None,
@@ -8961,7 +9367,9 @@ OUTPUT FORMAT:
                 or session_state.get("template_document_type")
                 or ""
             ),
+            advocate_slot_labels=advocate_ctx is not None,
         )
+        prompt = _with_token_instruction(prompt)
         if revision_base is not None:
             # Untouched text must come back verbatim, or every rewording the
             # model allows itself shows up as a suggested change.
@@ -9002,6 +9410,10 @@ OUTPUT FORMAT:
         # rules before anything compares, stores or renders the draft — the
         # regressed-value restore below matches on clean ``<Label>`` tokens.
         markdown = normalize_if_enabled(markdown)
+        # SIM-237: restore tokens and fill the advocate slots BEFORE the
+        # regressed-value restore, so a filled slot is never "restored" from
+        # an older line and the restore sees the same values as the draft.
+        markdown = _fill_advocates(markdown)
 
         # Re-render safety net: a revision/re-render must never re-blank a field
         # that was already filled (e.g. fill the execution date and lose the
@@ -9023,12 +9435,12 @@ OUTPUT FORMAT:
         # reverting to English. Non-fatal: on failure the English revision ships.
         _active_lang = (session_state.get("draft_language") or "").strip()
         if _active_lang and _active_lang.lower() not in ("", "english"):
-            _tr_prompt = build_draft_translate_prompt(
+            _tr_prompt = _with_token_instruction(build_draft_translate_prompt(
                 role=role,
                 case_summary=case_summary,
-                draft_markdown=markdown,
+                draft_markdown=_mask_turn(markdown) or "",
                 target_language=_active_lang,
-            )
+            ))
             try:
                 _tr_raw = await gemini_client.generate_longform(
                     _tr_prompt,
@@ -9077,6 +9489,8 @@ OUTPUT FORMAT:
         markdown = normalize_if_enabled(markdown)
         # SIM-209: the model never does arithmetic — re-add every table total.
         markdown = _check_totals(markdown)
+        # SIM-237: again after the last model pass (re-translation); idempotent.
+        markdown = _fill_advocates(markdown)
 
         # Generate the .docx artifact, upload to GCS, and collect the
         # download URL. Any failure here is non-fatal — markdown still
@@ -9177,6 +9591,7 @@ OUTPUT FORMAT:
                         case_facts_brief=case_facts,
                         applicable_laws_brief=case_context.get("applicable_laws_brief") or "",
                         draft_language=session_state.get("draft_language"),
+                        **_advocate_review_kwargs((tpl or {}).get("interactive_variables")),
                     )
                     # Anchors are internal: removed before anything stores
                     # or emits the review, whether or not the flag is on.

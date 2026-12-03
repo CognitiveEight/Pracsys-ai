@@ -1,0 +1,45 @@
+{
+  "removed": 1,
+  "kept_replies": 1,
+  "comments": [
+    [
+      "2",
+      "Fictional Lawyer"
+    ],
+    [
+      "3",
+      "Fictional Lawyer"
+    ]
+  ],
+  "rangeStart": [
+    "2",
+    "3"
+  ],
+  "rangeEnd": [
+    "2",
+    "3"
+  ],
+  "reference": [
+    "2",
+    "3"
+  ],
+  "commentsExtended": [
+    [
+      "10000002",
+      null
+    ],
+    [
+      "10000003",
+      null
+    ]
+  ],
+  "commentsIds": [
+    "10000002",
+    "10000003"
+  ],
+  "commentsExtensible": [
+    "20000002",
+    "20000003"
+  ],
+  "tracked_changes": 0
+}

@@ -143,7 +143,7 @@ delivery and never raises.
 |---|---|---|---|
 | `document_feature_response` | `featureType: str`, `workspaceId: str`, `userId: str`, `payload: object`, `metadata: Usage metadata` (envelope built in `_emit_document_feature`, `handlers/chat.py`) | `_emit_document_feature` and a few direct emits in `workspace_events.py`, `document_reload.py`, `run_control.py`, `objective_change.py` | The only event that clears a panel loader. Undelivered envelopes are buffered per `(workspaceId, featureType)` and re-sent on reconnect. Ingestion failure sends `{featureType: "document_assessments", workspaceId, userId, error: str, metadata}` |
 | `workspace:refresh` | `workspaceId: str`, `featureTypes: [str]`, `reason: str`, `refreshId: str`, `timestamp: str`, `userId?: str` (`_emit_workspace_refresh`, `handlers/objective_change.py`) | `_emit_workspace_refresh` | Arms one frontend loader per `featureTypes` entry. Each one needs a terminal `document_feature_response` |
-| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
+| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230; `inDocument?: bool`, SIM-234) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
 | `probing_prompts_response` | `workspaceId`, `userId`, `actionableId`, `chatId`, `chatType`, `viewType` (echoed), `prompts: [str]`, `timestamp?` (echoed), `metadata?: Usage metadata` (built in `_handle_probing_prompts_request`, `handlers/chat.py`) | `handlers/chat.py` | Throttled per workspace (`PROBING_THROTTLE_SECONDS`) |
 | `applicable_law_relevance_response` | `workspaceId: str`, `userId: str`, `law: object`, `requestId?: str` (`handlers/law_relevance.py`) | `handlers/law_relevance.py` | Sent after a `document_feature_response` with `featureType: "applicable_law_relevance"` carrying the same body |
 | `case_law_document_response` | `workspaceId: str`, `userId: str`, `accepted: bool`, `requestId?: str`, `caseLaw?: {citation?, court?, summary?, referenceUrl?, referenceName?: str, relevance: "High" \| "Medium" \| "Low"}`, `rejectionReason?: str` (`CaseLawDocumentResponse`) | `handlers/case_laws.py` | Echoes `requestId` |
@@ -205,6 +205,18 @@ the free checks only. Stored in the drafting session as
 re-exported version, and with `DRAFT_REVIEW_ENABLED=false`. A `view`
 collaborator gets it without `applyInstruction`. Apply = the frontend sends
 `applyInstruction` as the next `user_message_request.content`; no new event.
+
+SIM-234 adds `draftReview.inDocument?: bool` (additive). It is `true` only
+when the Word file behind `draftDocument.downloadUrl` carries this review as
+comments by "SimplerToday AI" (one per suggestion, one per unfilled
+placeholder; written by `app/processing/docx_review_comments.py` behind
+`DRAFT_REVIEW_DOCX_COMMENTS_ENABLED`, default false); absent otherwise. It is
+stored and echoed with the review and kept for a `view` collaborator. The
+frontend shows a one-line "N review suggestions are in the document — Open
+Editor" instead of the card when it is true; the backend must pass it through
+its review sanitiser. Meaning change: `draftRefusal.comments` counts non-AI
+comments only, because the AI's own review comments are not open review state
+(the "open changes" rule in `docs/contracts/backend-ai-socket-events.md`).
 
 ## Not fully typed
 

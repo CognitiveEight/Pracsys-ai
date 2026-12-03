@@ -4076,8 +4076,12 @@ Rules:
 - `applyInstruction`: an instruction to the drafting assistant, at most 350
   characters, starting "Revise the draft to ...". When the value needed is not
   in the case material, write "Ask me for ... and add it to ..." instead.
+- `anchor` (optional): a short phrase, at most 160 characters, copied word for
+  word from the DRAFT, that the item is about; it marks where the item applies
+  in the document. Omit it when the item is about something absent from the
+  draft. Never quote the case material here.
 - Return ONLY JSON: {"suggestions": [{"category", "severity", "title",
-  "detail", "location", "applyInstruction", "evidence"}]}.
+  "detail", "location", "applyInstruction", "evidence", "anchor"}]}.
 """
 
 
@@ -4145,7 +4149,8 @@ DRAFT TO REVIEW:
 
 TASK: list what is still missing or inconsistent in the draft, as the JSON
 object described in the system instruction. Suggest only; never rewrite the
-draft; never invent a fact.
+draft; never invent a fact. Where an item concerns specific text, give its
+`anchor`: a short phrase copied exactly from the DRAFT above.
 """.format(
         role=role_upper,
         blueprint="\n".join(blueprint),

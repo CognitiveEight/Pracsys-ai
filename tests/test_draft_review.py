@@ -769,3 +769,231 @@ async def test_review_cost_in_turn_metadata(handler, model, monkeypatch):
     # Reported once: nothing is left for the next emit to report again.
     left = usage_mod.pending_workspace_usage(WS)
     assert left is None or usage_mod.llm_price(left)["price"] == 0
+
+
+# ---------------------------------------------------------------- SIM-234
+
+
+FX_URL = "https://storage.example.invalid/drafts/ws_fictional/fx.docx"
+
+
+class _HookExport:
+    """An export that renders the real .docx, runs the SIM-234 hook on it
+    and "uploads" (records) the result."""
+
+    def __init__(self, url=FX_URL):
+        self.url = url
+        self.hooked = []
+        self.uploaded = []
+
+    async def __call__(self, **kw):
+        from app.processing.docx_generator import render_markdown_to_docx
+
+        hook = kw.get("finalize_docx")
+        self.hooked.append(hook is not None)
+        data = render_markdown_to_docx(kw["markdown"], template_docx_bytes=None,
+                                       title="Fictional Notice")
+        if hook is not None:
+            data = await hook(data)
+        self.uploaded.append(data)
+        return self.url
+
+
+@pytest.fixture
+def comments_on(monkeypatch):
+    monkeypatch.setattr(settings, "draft_review_docx_comments_enabled", True)
+
+
+def _ai_comments(data):
+    from app.processing.docx_review_state import scan_review_state
+
+    return scan_review_state(data).ai_comments
+
+
+def _no_anchor_anywhere(obj):
+    return "anchor" not in json.dumps(obj)
+
+
+def test_anchor_validated_item_kept():  # AC-30
+    kept, dropped = R.validate_ai_items(
+        [_ai_item(1, anchor="called upon to pay the outstanding amount"),
+         _ai_item(2, anchor="a phrase that is not in the draft at all")],
+        findings=[], case_summary=CASE_SUMMARY, case_facts_brief=CASE_FACTS,
+        draft_markdown=NOTICE_MD)
+    assert dropped == 0 and len(kept) == 2
+    assert kept[0]["anchor"] == "called upon to pay the outstanding amount"
+    assert "anchor" not in kept[1]
+    too_long = R.validate_ai_items(
+        [_ai_item(3, anchor="x" * (R.ANCHOR_MAX + 1))], findings=[],
+        case_summary="", case_facts_brief="", draft_markdown="x" * 500)[0]
+    assert too_long and "anchor" not in too_long[0]
+
+
+def test_prompt_and_schema_ask_for_anchor():
+    from app.prompts.drafting import DRAFT_REVIEW_INSTRUCTION, build_draft_review_prompt
+
+    item_props = R.DRAFT_REVIEW_RESPONSE_SCHEMA["properties"]["suggestions"]["items"]["properties"]
+    assert "anchor" in item_props
+    assert "anchor" in DRAFT_REVIEW_INSTRUCTION
+    assert "anchor" in build_draft_review_prompt(draft_markdown="x", role="PETITIONER")
+
+
+async def test_anchors_never_stored_or_emitted(handler, model, monkeypatch, comments_on):  # AC-31
+    H, emits = handler
+    agent = _Agent(monkeypatch)
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", _HookExport())
+    agent.session.update(_state())
+    model.review_response = _ai_json([_ai_item(1, anchor="called upon to pay")])
+    resp = await _handle(H, emits)
+    assert resp["draftReview"]["suggestions"]
+    assert _no_anchor_anywhere(resp) and _no_anchor_anywhere(agent.session["last_draft_review"])
+    assert all(_no_anchor_anywhere(s["state"]) for s in agent.saved)
+    AIResponsePayload(**resp)
+    # Flag off: still never stored or emitted.
+    monkeypatch.setattr(settings, "draft_review_docx_comments_enabled", False)
+    agent.session.update(_state())
+    resp = await _handle(H, emits)
+    assert _no_anchor_anywhere(resp) and _no_anchor_anywhere(agent.session["last_draft_review"])
+
+
+async def test_in_document_only_when_placed(model, monkeypatch, comments_on):  # AC-33
+    import app.langgraph.drafting_agent as agent_module
+    from app.processing import docx_review_comments as C
+
+    _Agent(monkeypatch)
+    export = _HookExport()
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", export)
+    state = await _render(_state())
+    assert state["last_draft_review"]["inDocument"] is True
+    assert export.hooked == [True] and _ai_comments(export.uploaded[-1]) >= 1
+
+    # The upload fails: no downloadUrl, so no inDocument.
+    export.url = None
+    state = await _render(_state())
+    assert "inDocument" not in state["last_draft_review"]
+
+    # The self-check fails: the original bytes ship, no inDocument.
+    export.url = FX_URL
+    monkeypatch.setattr(agent_module, "_annotate_with_review",
+                        lambda d, r, a: C.CommentResult(d, False, C.REASON_VERIFY))
+    state = await _render(_state())
+    assert "inDocument" not in state["last_draft_review"]
+    assert _ai_comments(export.uploaded[-1]) == 0
+
+
+async def test_in_document_nothing_placed(model, monkeypatch, comments_on):  # AC-33 (3rd case)
+    _Agent(monkeypatch, render_md=CLEAN_NOTICE_MD)
+    export = _HookExport()
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", export)
+    state = await _render(_state())
+    review = state["last_draft_review"]
+    assert review["suggestions"] == []
+    assert "inDocument" not in review and _ai_comments(export.uploaded[-1]) == 0
+
+
+async def test_in_document_echo_and_view(model, monkeypatch, comments_on):  # AC-34
+    agent = _Agent(monkeypatch)
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", _HookExport())
+    agent.session.update(_state())
+    first = await _turn("Add a demand paragraph.")
+    assert first["draftReview"]["inDocument"] is True
+
+    async def _chat_router(prompt="", *_a, **kw):
+        return json.dumps({"action": "chat_reply", "params": {},
+                           "assistant_message": "Fifteen days.", "reasoning": "question"})
+
+    monkeypatch.setattr(gemini_client, "generate", _chat_router)
+    later = await _turn("How many days does the notice give?")
+    assert later["draftReview"]["inDocument"] is True
+    viewer = R.strip_apply_instructions(later["draftReview"])
+    assert viewer["inDocument"] is True
+    DraftReview(**viewer)
+
+
+async def test_no_review_no_comments(model, monkeypatch, comments_on):  # AC-50
+    async def _none(**_kw):
+        return None
+
+    monkeypatch.setattr(R, "review_draft", _none)
+    _Agent(monkeypatch)
+    export = _HookExport()
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", export)
+    records = []
+    sink = logger.add(lambda m: records.append(m.record["message"]), level="DEBUG")
+    try:
+        state = await _render(_state())
+    finally:
+        logger.remove(sink)
+    assert "last_draft_review" not in state
+    assert _ai_comments(export.uploaded[-1]) == 0
+    lines = [m for m in records if m.startswith("draft_review_comments outcome=")]
+    assert len(lines) == 1 and "outcome=skipped" in lines[0] and "in_document=no" in lines[0]
+
+
+async def test_hook_on_tracked_fallback(model, monkeypatch, comments_on):  # AC-51
+    import app.langgraph.drafting_agent as agent_module
+    import app.processing.docx_track_changes as track_module
+    from app.processing.docx_generator import render_markdown_to_docx
+    from app.storage import draft_files
+
+    _Agent(monkeypatch)
+    export = _HookExport()
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", export)
+    monkeypatch.setattr(settings, "draft_revisions_as_tracked_changes", True)
+    base = render_markdown_to_docx(CLEAN_NOTICE_MD, template_docx_bytes=None, title="x")
+    monkeypatch.setattr(track_module, "build_tracked_revision",
+                        lambda *a, **k: track_module.TrackedResult(base, "ok"))
+    monkeypatch.setattr(draft_files, "draft_bucket", lambda: "bucket-fictional")
+
+    def _upload_fails(_ws, _data):
+        raise RuntimeError("fictional upload failure")
+
+    monkeypatch.setattr(draft_files, "upload_draft_docx", _upload_fails)
+    calls = []
+    real = agent_module._annotate_with_review
+
+    def _counting(d, r, a):
+        calls.append(1)
+        return real(d, r, a)
+
+    monkeypatch.setattr(agent_module, "_annotate_with_review", _counting)
+    token = agent_module._TURN_REVISION_BASE.set((base, CLEAN_NOTICE_MD))
+    try:
+        state = await _render(_state())
+    finally:
+        agent_module._TURN_REVISION_BASE.reset(token)
+    assert len(model.review_calls) == 1  # the review ran, and was awaited, once
+    assert len(calls) == 2  # tracked bytes, then the clean bytes actually uploaded
+    assert export.hooked == [True] and _ai_comments(export.uploaded[-1]) >= 1
+    assert state["last_draft_review"]["inDocument"] is True
+    assert state["last_draft_document"]["downloadUrl"] == FX_URL
+
+
+async def test_no_comments_without_review_paths(model, monkeypatch, comments_on):  # AC-53
+    import inspect
+
+    from app.langgraph.drafting_agent import DraftingAgent
+
+    agent = _Agent(monkeypatch)
+    export = _HookExport()
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", export)
+    agent.session.update(_state())
+    await _turn("Add a demand paragraph.")
+    assert export.hooked == [True]
+
+    finalized = await _turn("finalize the draft")
+    assert finalized["draftReview"] is None and export.hooked[-1] is False
+    assert _ai_comments(export.uploaded[-1]) == 0
+
+    async def _translate_router(prompt="", *_a, **kw):
+        if kw.get("task") == "draft_review":
+            return _ai_json([])
+        return json.dumps({"action": "translate_draft", "params": {"target_language": "Hindi"},
+                           "assistant_message": "", "reasoning": "translate"})
+
+    monkeypatch.setattr(gemini_client, "generate", _translate_router)
+    translated = await _turn("Translate the draft into Hindi.")
+    assert translated["draftReview"] is None and export.hooked[-1] is False
+    assert _ai_comments(export.uploaded[-1]) == 0
+    # The draft_file_build_request rebuild has no review and no hook.
+    assert "finalize_docx" not in inspect.getsource(DraftingAgent.build_docx_from_text)

@@ -32,6 +32,16 @@ SIM-230 (AI review suggestions after every draft):
  12. disconnect — the socket reports not delivered: the payload, draftReview
                   included, waits in _pending_ai_responses
 
+SIM-234 (the review as Word comments in the delivered file; flag pinned per group):
+ 13. comments            — one upload, after the review; the file holds the
+                           comments; draftReview.inDocument true; no anchor
+ 14. comments_off        — flag off (default): exactly SIM-230, no inDocument
+ 15. comments_timeout    — AI review times out: free-check comments only
+ 16. comments_cancel     — turn cancelled during the review: no upload
+ 17. comments_disconnect — undelivered reply buffered with inDocument
+ 18. comments_stop       — a stop does not cancel the turn; file and reply go out
+ 19. comments_view       — a view collaborator: same file, no applyInstruction
+
 USAGE
     python tests/offline/verify_draft_revise_from_base.py
     python tests/offline/verify_draft_revise_from_base.py --list
@@ -389,6 +399,234 @@ def _validates(resp):
         return False
 
 
+# ---------------------------------------------------------------- SIM-234
+
+UPLOADS = []
+TIMELINE = []
+FX_DOWNLOAD = "https://storage.example.invalid/drafts/ws_fictional/fx-commented.docx"
+# The review's AI item, with the internal anchor quote (never emitted).
+ANCHORED_RESPONSE = json.dumps({"suggestions": [{
+    "category": "legal_requisite", "severity": "medium",
+    "title": "Fictional notice period not stated",
+    "detail": "The notice does not state the fictional statutory notice period.",
+    "applyInstruction": "Revise the draft to state the notice period in the demand.",
+    "anchor": "Pay in fifteen days",
+}]})
+
+
+def _install_comments(base_bytes, *, review_response=ANCHORED_RESPONSE, review_gate=None):
+    """_install, plus: the real render of the .docx with the SIM-234 hook,
+    and an upload that records the bytes. ``review_gate`` (an awaitable
+    factory) runs inside the review call."""
+    _install(base_bytes)
+    UPLOADS.clear()
+    TIMELINE.clear()
+    plain_router = _gc.gemini_client.generate
+
+    async def _router(prompt="", *_a, **kw):
+        if kw.get("task") == "draft_review":
+            MODEL_CALLS.append("review")
+            REVIEW_CALLS.append(prompt)
+            if review_gate is not None:
+                await review_gate()
+            TIMELINE.append("review_done")
+            return review_response
+        return await plain_router(prompt, *_a, **kw)
+
+    async def _export(**kw):
+        hook = kw.get("finalize_docx")
+        data = render_markdown_to_docx(kw["markdown"], template_docx_bytes=None,
+                                       title="Legal Notice")
+        if hook is not None:
+            data = await hook(data)
+        TIMELINE.append("upload")
+        UPLOADS.append(data)
+        return FX_DOWNLOAD
+
+    _gc.gemini_client.generate = _router
+    DA._export_draft_docx = _export
+
+
+def _ai_comment_count(data):
+    from app.processing.docx_review_state import scan_review_state
+
+    return scan_review_state(data).ai_comments
+
+
+def _no_anchor(obj):
+    return "anchor" not in json.dumps(obj, default=str)
+
+
+async def check_comments():
+    print("\n[13] SIM-234 review comments in the delivered file")
+    settings.draft_review_docx_comments_enabled = True
+    try:
+        _install_comments(_docx())
+        resp = await _run(_payload())
+    finally:
+        settings.draft_review_docx_comments_enabled = False
+    review = (resp or {}).get("draftReview") or {}
+    check("one upload", len(UPLOADS) == 1, str(len(UPLOADS)))
+    check("uploaded after the review", TIMELINE == ["review_done", "upload"], str(TIMELINE))
+    check("uploaded file holds the review's comments",
+          bool(UPLOADS) and _ai_comment_count(UPLOADS[0]) >= len(review.get("suggestions") or []) > 0)
+    check("draftReview.inDocument true", review.get("inDocument") is True)
+    check("no anchor in the payload", _no_anchor(resp))
+    check("no anchor in the session", _no_anchor(SESSION.get("last_draft_review")))
+    check("payload validates", _validates(resp))
+
+
+async def check_comments_off():
+    print("\n[14] SIM-234 flag off (default)")
+    check("flag defaults to false",
+          type(settings).model_fields["draft_review_docx_comments_enabled"].default is False)
+    settings.draft_review_docx_comments_enabled = False
+    _install_comments(_docx())
+    resp = await _run(_payload())
+    review = (resp or {}).get("draftReview") or {}
+    check("review still delivered (SIM-230)", bool(review.get("suggestions")))
+    check("no comments in the file", bool(UPLOADS) and _ai_comment_count(UPLOADS[0]) == 0)
+    check("no inDocument", "inDocument" not in review)
+    check("no anchor in the payload", _no_anchor(resp))
+    check("payload validates", _validates(resp))
+
+
+async def check_comments_timeout():
+    print("\n[15] SIM-234 AI review times out")
+
+    async def _slow():
+        await asyncio.sleep(1.0)
+
+    settings.draft_review_docx_comments_enabled = True
+    settings.draft_review_timeout_seconds = 0.2
+    try:
+        _install_comments(_docx(), review_gate=_slow)
+        resp = await _run(_payload())
+    finally:
+        settings.draft_review_docx_comments_enabled = False
+        settings.draft_review_timeout_seconds = 5.0
+    review = (resp or {}).get("draftReview") or {}
+    suggestions = review.get("suggestions") or []
+    check("status partial", review.get("status") == "partial")
+    check("free checks only", all(s.get("source") == "check" for s in suggestions))
+    check("upload still made", len(UPLOADS) == 1)
+    placed = _ai_comment_count(UPLOADS[0]) if UPLOADS else 0
+    check("inDocument true iff a comment was placed",
+          (review.get("inDocument") is True) == (placed > 0), f"placed={placed}")
+    check("payload validates", _validates(resp))
+
+
+async def check_comments_cancel():
+    print("\n[16] SIM-234 turn cancelled during the review")
+    started = asyncio.Event()
+
+    async def _block():
+        started.set()
+        await asyncio.sleep(30)
+
+    settings.draft_review_docx_comments_enabled = True
+    try:
+        _install_comments(_docx(), review_gate=_block)
+        task = asyncio.create_task(_run(_payload()))
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await asyncio.sleep(0.05)  # the export is now waiting on the review
+        task.cancel()
+        cancelled = False
+        try:
+            await task
+        except asyncio.CancelledError:
+            cancelled = True
+    finally:
+        settings.draft_review_docx_comments_enabled = False
+    check("CancelledError propagates", cancelled)
+    check("no upload made", UPLOADS == [])
+    check("no reply emitted", not [p for e, p in EMITS if e == "ai_response"])
+
+
+async def check_comments_disconnect():
+    print("\n[17] SIM-234 undelivered reply")
+
+    class _DroppingSocket(_FakeSocket):
+        async def emit_ai_response(self, payload):
+            EMITS.append(("ai_response", payload))
+            return False
+
+    settings.draft_review_docx_comments_enabled = True
+    H._socket_client = _DroppingSocket()
+    try:
+        _install_comments(_docx())
+        await _run(_payload())
+    finally:
+        H._socket_client = _FakeSocket()
+        settings.draft_review_docx_comments_enabled = False
+    pending = H._pending_ai_responses.pop("chat_fictional_sim219", None) or {}
+    check("payload buffered for the reconnect", bool(pending))
+    check("buffered review carries inDocument",
+          (pending.get("draftReview") or {}).get("inDocument") is True)
+    check("file uploaded once", len(UPLOADS) == 1)
+
+
+async def check_comments_stop():
+    print("\n[18] SIM-234 stop arrives while the turn waits on the review")
+
+    async def _stop_arrives():
+        H._run_epochs[WS] = H._run_epochs.get(WS, 0) + 1
+
+    settings.draft_review_docx_comments_enabled = True
+    try:
+        _install_comments(_docx(), review_gate=_stop_arrives)
+        resp = await _run(_payload())
+    finally:
+        settings.draft_review_docx_comments_enabled = False
+        H._run_epochs.pop(WS, None)
+    review = (resp or {}).get("draftReview") or {}
+    check("the turn was not cancelled: reply sent", bool(resp))
+    check("the file went out with comments",
+          len(UPLOADS) == 1 and _ai_comment_count(UPLOADS[0]) > 0)
+    check("inDocument true", review.get("inDocument") is True)
+
+
+async def check_comments_view():
+    print("\n[19] SIM-234 view collaborator")
+    viewer = "user_fictional_viewer"
+    hydrate = H.__dict__.get("_hydrate_workspace_caches")
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    settings.draft_review_docx_comments_enabled = True
+    H._hydrate_workspace_caches = _no_hydrate
+    P._participants[WS] = {viewer: {"userId": viewer, "name": "", "permission": "view"}}
+    try:
+        _install_comments(_docx())
+        await H.on_user_message_request({
+            "content": "Add a demand paragraph.", "chatType": "DRAFTING_ASSISTANT",
+            "workspaceId": WS, "userId": OWNER, "chatId": "chat_fictional_sim234_view",
+            "timestamp": "2026-12-03T10:00:00Z", "actionableId": "draft_session_fictional",
+            "askedBy": {"userId": viewer, "name": ""},
+        })
+    finally:
+        settings.draft_review_docx_comments_enabled = False
+        P.clear_participants(WS)
+        if hydrate is None:
+            H.__dict__.pop("_hydrate_workspace_caches", None)
+        else:
+            H._hydrate_workspace_caches = hydrate
+    out = [p for e, p in EMITS if e == "ai_response"]
+    resp = out[-1] if out else {}
+    review = resp.get("draftReview") or {}
+    check("the same file as the owner gets (one upload)",
+          len(UPLOADS) == 1 and (resp.get("draftDocument") or {}).get("downloadUrl") == FX_DOWNLOAD)
+    apply_text = b"state the notice period in the demand"
+    with zipfile.ZipFile(io.BytesIO(UPLOADS[0] if UPLOADS else b"")) as zf:
+        leaked = any(apply_text in zf.read(n) for n in zf.namelist())
+    check("no applyInstruction text in any part", not leaked)
+    check("inDocument present for the viewer", review.get("inDocument") is True)
+    check("no applyInstruction for the viewer",
+          all("applyInstruction" not in s for s in review.get("suggestions") or []))
+    check("payload validates", _validates(resp))
+
+
 CHECKS = [
     ("schema", check_schema),
     ("revised", check_revised),
@@ -400,6 +638,13 @@ CHECKS = [
     ("apply", check_apply),
     ("fallback", check_fallback),
     ("disconnect", check_disconnect),
+    ("comments", check_comments),
+    ("comments_off", check_comments_off),
+    ("comments_timeout", check_comments_timeout),
+    ("comments_cancel", check_comments_cancel),
+    ("comments_disconnect", check_comments_disconnect),
+    ("comments_stop", check_comments_stop),
+    ("comments_view", check_comments_view),
 ]
 
 
@@ -409,6 +654,8 @@ async def main():
     settings.draft_review_enabled = True
     settings.draft_review_ai_enabled = True
     settings.draft_review_timeout_seconds = 5.0
+    # SIM-234: off unless a comments group turns it on (default false).
+    settings.draft_review_docx_comments_enabled = False
     for _, fn in CHECKS:
         if asyncio.iscoroutinefunction(fn):
             await fn()

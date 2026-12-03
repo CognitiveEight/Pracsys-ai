@@ -150,7 +150,31 @@ def _inspect(docx_bytes: bytes) -> RevisionBase:
         return RevisionBase(outcome=OUTCOME_UNREADABLE, reason="convert_failed")
     if not markdown.strip():
         return RevisionBase(outcome=OUTCOME_UNREADABLE, reason="empty_body")
-    return RevisionBase(outcome=OUTCOME_OK, markdown=markdown, docx_bytes=docx_bytes)
+    return RevisionBase(
+        outcome=OUTCOME_OK, markdown=markdown, docx_bytes=_strip_ai_comments(docx_bytes)
+    )
+
+
+def _strip_ai_comments(docx_bytes: bytes) -> bytes:
+    """SIM-234: the base without the AI's own review comments, so a tracked
+    revision (SIM-220) never carries the previous review's comments. Only
+    reached after the scan passed, so no lawyer comment exists here. On a
+    failed strip the bytes are dropped and the turn builds the clean file."""
+    from app.processing.docx_review_comments import (
+        STRIP_FAILED,
+        strip_ai_review_comments,
+    )
+
+    result = strip_ai_review_comments(docx_bytes)
+    logger.info(
+        "draft_review_comments_strip removed={} kept_replies={} outcome={}",
+        result.removed,
+        result.kept_replies,
+        result.outcome,
+    )
+    if result.outcome == STRIP_FAILED or result.docx is None:
+        return b""
+    return result.docx
 
 
 def digest_matches(data: bytes, expected: Optional[str]) -> bool:

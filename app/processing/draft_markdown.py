@@ -27,6 +27,17 @@ from typing import List, Optional, Tuple
 # newline. HTML-looking tags are excluded (``html`` is off in the renderer,
 # but a stray ``<br>`` must not be counted or highlighted as a fill-in).
 PLACEHOLDER_RE = re.compile(r"<([A-Za-z][^<>\n]{0,79})>")
+# The SIM-209 marker on a table total that does not add up.
+TOTAL_MARKER_RE = re.compile(r"<check total:[^<>\n]*>", re.IGNORECASE)
+# Blank forms the ``<Label>`` pattern does not cover: {{handlebars}}, ____,
+# XXXX, "(to be filled)". Shared by the draft review's free checks (SIM-230)
+# and its Word comments (SIM-234), so both see the same blanks.
+BLANK_FORMS = (
+    ("{{…}}", re.compile(r"\{\{[^{}\n]{1,80}\}\}")),
+    ("____", re.compile(r"_{3,}")),
+    ("XXXX", re.compile(r"X{4,}", re.IGNORECASE)),
+    ("(to be filled)", re.compile(r"\(\s*to be filled[^)]*\)", re.IGNORECASE)),
+)
 _HTML_TAGS = frozenset({
     "br", "br/", "b", "i", "u", "p", "em", "strong", "sup", "sub", "span", "div",
     "hr", "hr/", "table", "tr", "td", "th", "ul", "ol", "li", "small", "s",

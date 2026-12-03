@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **SIM-245: revise a draft that has pending tracked changes or comments.**
+  A drafting revision whose latest version (`latestVersion`) still has
+  pending tracked changes or lawyer comments is no longer refused with
+  `draftRefusal.code: "open_changes"`. Instead (product owner, 2026-12-03):
+  every pending tracked change is accepted first, in the main text,
+  headers, footers, footnotes and endnotes (`w:ins`/`w:moveTo` kept,
+  `w:del`/`w:moveFrom` removed, formatting-change records dropped;
+  new `app/processing/docx_accept_changes.py`); the AI revises the accepted
+  text and writes its revision as new `SimplerToday AI` tracked changes
+  (SIM-220) or a clean file as before; every non-AI comment, replies
+  included, is kept in the delivered file with its author, date, initials,
+  text and threading (new `app/processing/docx_lawyer_comments.py`: kept in
+  place when its text is still visible, else re-anchored on that text,
+  else on the first non-empty body paragraph); SIM-234 still strips the
+  AI's own comments first and adds the new review's comments after. The
+  reply (`ai_response.content`) ends with "N pending changes were accepted
+  before revising." (counts only). `latestVersion.openChanges` no longer
+  refuses before download. Unchanged: an unreadable base (and a base whose
+  changes cannot be accepted, reason `accept_failed`) refuses as
+  `base_unreadable`; the backend's `DRAFT_EDITOR_OPEN` / `DRAFT_FILE_SAVING`
+  refusals. **Socket payloads: no field added or removed;** `open_changes`
+  is no longer produced while the setting is on, and `content` gains the
+  count sentence. New setting `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`
+  (**default true**; false restores the SIM-219 refusal exactly). New log
+  lines (counts only): `draft_lawyer_comments outcome= comments= kept=
+  reanchored= fallback= with_thread= added= replies=`, and `accepted=` /
+  `kept_comments=` on `draft_revise_from_base`. **Deploy order: the backend
+  guard change (no `DRAFT_HAS_OPEN_CHANGES`) first, then this.** Specs:
+  `specs/*/SIM-245-revise-with-pending-changes.md`. Needs `make e2e` before
+  deploy (drafting handler path).
+
 ### Added
 
 - **SIM-238: every judgment and section cited in a draft, checked.** Behind

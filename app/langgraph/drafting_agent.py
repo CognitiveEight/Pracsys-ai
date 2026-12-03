@@ -123,6 +123,81 @@ _CLASSIFY_CONTENT_CHARS = 4000
 _TURN_REVISION_BASE: ContextVar[Optional[Tuple[bytes, str]]] = ContextVar(
     "drafting_turn_revision_base", default=None
 )
+
+
+class _PendingBase:
+    """SIM-245: what the turn's base needed before revising. ``source`` is the
+    accepted base the lawyer's comments are carried from (empty when it has
+    none); ``not_carried`` counts comments a failed carry left out. Turn-only
+    (``_TURN_PENDING_BASE``); never stored in the session or logged."""
+
+    __slots__ = ("accepted", "comments", "source", "not_carried")
+
+    def __init__(self, accepted: int, comments: int, source: bytes) -> None:
+        self.accepted = accepted
+        self.comments = comments
+        self.source = source
+        self.not_carried = 0
+
+
+_TURN_PENDING_BASE: ContextVar[Optional[_PendingBase]] = ContextVar(
+    "drafting_turn_pending_base", default=None
+)
+
+
+def pending_accepted_notice(count: int) -> str:
+    """SIM-245: the reply's count sentence (a count only, never content)."""
+    if count == 1:
+        return "1 pending change was accepted before revising."
+    return f"{count} pending changes were accepted before revising."
+
+
+def comments_not_carried_notice(count: int) -> str:
+    """SIM-245: said only when a comment could not be carried over."""
+    noun = "comment" if count == 1 else "comments"
+    return (
+        f"{count} {noun} from the previous version could not be added to this "
+        "file; the previous version in the history still has them."
+    )
+
+
+def _carry_comments_sync(source: bytes, data: bytes):
+    from app.processing.docx_lawyer_comments import carry_lawyer_comments
+
+    return carry_lawyer_comments(source, data)
+
+
+async def _with_lawyer_comments(data: bytes) -> bytes:
+    """SIM-245: ``data`` (the file about to be uploaded) with the lawyer's
+    comments of the turn's base, before SIM-234 adds the review's comments.
+    The identity when the base had none. One summary line, counts only."""
+    pending = _TURN_PENDING_BASE.get()
+    if pending is None or not pending.source or not data:
+        return data
+    from app.processing.docx_lawyer_comments import CARRY_FAILED
+
+    try:
+        res = await asyncio.to_thread(_carry_comments_sync, pending.source, data)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("draft_lawyer_comments failed: {}", type(exc).__name__)
+        pending.not_carried = pending.comments
+        return data
+    pending.not_carried = pending.comments if res.outcome == CARRY_FAILED else 0
+    logger.info(
+        "draft_lawyer_comments outcome={} comments={} kept={} reanchored={} fallback={} "
+        "with_thread={} added={} replies={}",
+        res.outcome,
+        res.comments or pending.comments,
+        res.kept,
+        res.reanchored,
+        res.fallback,
+        res.with_thread,
+        res.added,
+        res.replies,
+    )
+    return res.docx
 # SIM-237: the advocates of the current turn (validated request fields, the
 # list used, the session's pick). Set and reset in handle_turn; never stored.
 # Only the picked directory ids and one flag go into the drafting session.
@@ -4497,6 +4572,7 @@ class DraftingAgent:
         started from a global template keeps reading the version it began on.
         """
         base_token = _TURN_REVISION_BASE.set(None)
+        pending_token = _TURN_PENDING_BASE.set(None)
         advocates_token = _TURN_ADVOCATES.set(None)
         token = _TURN_FORMAT_LAYOUT.set(None)
         try:
@@ -4511,6 +4587,7 @@ class DraftingAgent:
             _TURN_FORMAT_LAYOUT.reset(token)
             # SIM-237: the advocates never outlive the turn (stop, error or not).
             _TURN_ADVOCATES.reset(advocates_token)
+            _TURN_PENDING_BASE.reset(pending_token)
             _TURN_REVISION_BASE.reset(base_token)
 
     async def _handle_turn(
@@ -5043,12 +5120,27 @@ class DraftingAgent:
         )
 
         draft_document = session_state.get("last_draft_document")
+        pending = _TURN_PENDING_BASE.get()
         if adopted_base_chars is not None:
             logger.info(
-                "draft_revise_from_base outcome={} tracked=0 comments=0 chars={}",
+                "draft_revise_from_base outcome={} tracked=0 comments=0 chars={} "
+                "accepted={} kept_comments={}",
                 "revised" if is_draft_delivery else "adopted",
                 adopted_base_chars,
+                pending.accepted if pending is not None else 0,
+                pending.comments if pending is not None else 0,
             )
+        content = session_state.get("last_assistant_message") or ""
+        if is_draft_delivery and pending is not None:
+            # SIM-245: counts only, after the draft (and any fallback notice).
+            notes = []
+            if pending.accepted:
+                notes.append(pending_accepted_notice(pending.accepted))
+            if pending.not_carried:
+                notes.append(comments_not_carried_notice(pending.not_carried))
+            if notes:
+                joined = " ".join(notes)
+                content = f"{content}\n\n{joined}" if content else joined
         if isinstance(draft_document, dict) and (draft_id or adopted_base_chars is not None):
             # Echo the backend's ids on a copy: the persisted session keeps
             # the AI's own record unchanged.
@@ -5059,7 +5151,7 @@ class DraftingAgent:
                 draft_document["baseVersion"] = _as_int(base_version)
 
         result = {
-            "content": session_state.get("last_assistant_message") or "",
+            "content": content,
             "draftStatus": session_state.get("draft_status") or "gathering_info",
             "openQuestions": list(session_state.get("open_questions") or []),
             "draftDocument": draft_document,
@@ -5101,8 +5193,11 @@ class DraftingAgent:
         translate) works from the lawyer's version.
 
         ``open_changes_flag`` (the backend's ``latestVersion.openChanges``)
-        refuses before any download; an empty ``base_url`` refuses as
-        unreadable; ``expected_sha256`` must match the downloaded bytes.
+        refuses before any download, unless SIM-245's
+        ``DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`` is on: then the file
+        itself decides, its pending changes are accepted and its comments
+        kept. An empty ``base_url`` refuses as unreadable;
+        ``expected_sha256`` must match the downloaded bytes.
         """
         from app.processing.draft_revision_base import (
             OUTCOME_OK,
@@ -5110,10 +5205,11 @@ class DraftingAgent:
             OUTCOME_UNREADABLE,
             RevisionBase,
             load_revision_base,
+            pending_changes_enabled,
         )
 
         try:
-            if open_changes_flag:
+            if open_changes_flag and not pending_changes_enabled():
                 base = RevisionBase(outcome=OUTCOME_OPEN_CHANGES, reason="backend_flag")
             elif not base_url:
                 base = RevisionBase(outcome=OUTCOME_UNREADABLE, reason="no_url")
@@ -5162,6 +5258,11 @@ class DraftingAgent:
         if base.docx_bytes:
             # SIM-220: kept for this turn only, for the tracked-changes path.
             _TURN_REVISION_BASE.set((base.docx_bytes, markdown))
+        if base.accepted_changes or base.comments_source:
+            # SIM-245: the count for the reply and the comments to carry.
+            _TURN_PENDING_BASE.set(
+                _PendingBase(base.accepted_changes, base.comments, base.comments_source)
+            )
         return None, state, len(markdown)
 
     async def _dispatch_classified_turn(
@@ -8785,6 +8886,9 @@ OUTPUT FORMAT:
             # and footers (and any token a template model left), before
             # SIM-234's comments so a filled slot never gets a comment.
             docx_bytes = await self._advocate_docx_pass(docx_bytes, route=path_used)
+            # SIM-245: a revision of a commented base keeps the lawyer's
+            # comments in the rebuilt file too, before the review's.
+            docx_bytes = await _with_lawyer_comments(docx_bytes)
             if finalize_docx is not None and docx_bytes:
                 docx_bytes = await finalize_docx(docx_bytes)
 
@@ -9273,6 +9377,8 @@ OUTPUT FORMAT:
                 reason = result.reason
                 if result.docx is not None:
                     data = result.docx
+                    # SIM-245: the lawyer's comments, before the review's.
+                    data = await _with_lawyer_comments(data)
                     if finalize_docx is not None:
                         data = await finalize_docx(data)
                     url = await asyncio.to_thread(upload_draft_docx, workspace_id, data)

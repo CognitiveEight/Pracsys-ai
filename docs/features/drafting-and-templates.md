@@ -109,11 +109,19 @@ app page in `other_side`.
    openChanges, sha256}` (or the earlier `baseDocumentUrl` / `baseVersion`),
    the agent reads that file once, before any model call
    (`app/processing/draft_revision_base.py`):
-   - `latestVersion.openChanges` true → refused with `open_changes` before
-     any download (no counts);
    - tracked changes or comments still open (`docx_review_state.py`, the
-     contract's list) → refused with `draftRefusal.code: "open_changes"` and
-     the counts; the lawyer settles them in the editor first;
+     contract's list) → **SIM-245: revised anyway.** The pending changes are
+     accepted first (`docx_accept_changes.py`: insertions kept, deletions
+     removed, formatting-change records dropped; main text, headers,
+     footers, footnotes and endnotes), every lawyer comment and reply is
+     kept in the delivered file (`docx_lawyer_comments.py`: on its text when
+     that still exists, else on the first body paragraph), and the reply ends
+     with "N pending changes were accepted before revising." A file whose
+     changes cannot be accepted is refused as `base_unreadable`. With
+     `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED=false` the SIM-219 refusal
+     comes back: `latestVersion.openChanges` true refuses with `open_changes`
+     before any download (no counts), and open changes in the file refuse
+     with `draftRefusal.code: "open_changes"` and the counts;
    - no link, link failed or expired, file too large, SHA-256 different from
      `latestVersion.sha256`, or not a .docx → refused with `base_unreadable`.
      The AI's own copy is never used instead;
@@ -504,12 +512,15 @@ picker in case settings.
 | Draft storage bucket not configured (`GCS_DOCX_BUCKET_NAME`) | Draft shows, no Word download | Export returns nothing; Markdown still returned |
 | Word export fails | Draft shows, no Word download | Returns `draftDocument` without `downloadUrl`; the backend can ask again with `draft_file_build_request` |
 | Rebuild requested for a deleted case | Rebuild fails | `draft_file_build_response` `error` / `invalid_request`; the purge stays armed |
-| Latest version has open tracked changes or comments (including the AI's own suggested edits) | "…including any changes suggested by the AI. Accept or reject them in the editor, then ask again." | `draftRefusal: open_changes` with counts; no model call |
+| Latest version has pending tracked changes (including the AI's own suggested edits) and/or comments (SIM-245) | The revision, then "N pending changes were accepted before revising."; every comment still in the file | Changes accepted, comments carried; `draft_revise_from_base accepted=` and `draft_lawyer_comments outcome=ok kept= reanchored= fallback=` |
+| The same, with `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED=false` | "…including any changes suggested by the AI. Accept or reject them in the editor, then ask again." | `draftRefusal: open_changes` with counts; no model call |
+| Pending changes cannot be accepted (SIM-245) | "I could not open the latest version…" | `draftRefusal: base_unreadable` (reason `accept_failed`); no model call |
+| Lawyer comments cannot be written into the revised file (SIM-245) | The revision, and a sentence that N comments are still only in the previous version | File delivered without them; `draft_lawyer_comments outcome=failed` |
 | A tracked-changes revision rewrote most of the draft (SIM-220) | A clean new version, and one sentence saying why | Clean rebuild; `trackedChanges` absent; `reason=too_many_changes` |
 | Latest version's link expired or file unreadable | "I could not open the latest version…" | `draftRefusal: base_unreadable`; no model call |
 | Draft review times out, fails or is blocked (SIM-230) | The free-check suggestions only | `draftReview.status: partial`; the draft is delivered as usual |
 | Review comments cannot be written into the file (SIM-234) | The file without comments, and the review card in chat | Original bytes uploaded; `inDocument` absent; `draft_review_comments outcome=verify_failed\|error` |
-| Lawyer replies in an AI comment thread, then asks for a revision (SIM-234) | "…tracked changes or comments that are still open…" | `draftRefusal: open_changes` counting the lawyer's comments; AI comments never count |
+| Lawyer replies in an AI comment thread, then asks for a revision (SIM-234) | The revision; the reply is kept as its own thread (SIM-245) | AI comments stripped, the reply carried; with the SIM-245 setting off, `draftRefusal: open_changes` counting the lawyer's comments |
 | Case has no advocate list and no directory is sent (SIM-237) | Advocate slots stay placeholders, listed by the review | No question; `advocate_fill on_record=0 directory=0` |
 | Lawyer skips the advocate question, or names no one clearly (SIM-237) | A note that the advocate details are left blank | Question closed for the session; slots stay placeholders |
 | Word-file advocate pass fails (SIM-237) | The file with the template's advocate placeholders | Bytes kept; `advocate_fill docx pass failed route= error=` |
@@ -660,5 +671,6 @@ Outbound:
 | 2026-11-30 | Review suggestions and a readiness score after every draft (`ai_response.draftReview`) | SIM-230 |
 | 2026-12-03 | Review suggestions as Word comments in the delivered file (flag, default off); `draftReview.inDocument`; AI comments exempt from open changes and stripped on rewrite | SIM-234 |
 | 2026-12-03 | Advocates on record filled from the firm's directory; one "which advocates" question; `advocatesOnRecordSelected`; values masked from every prompt | SIM-237 |
+| 2026-12-03 | Revise a draft with pending tracked changes or comments: changes accepted first, lawyer comments kept, count in the reply (`DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`, default on; backend deploys first) | SIM-245 |
 | 2026-12-03 | The source of every date and amount of a draft (`ai_response.draftSources`, flag, default off); `unsourced_fact` review item; optional Word comments per fact | SIM-239 |
 | 2026-12-03 | Every judgment and section cited in a draft checked (Indian Kanoon, Vertex AI Search, statutory register; flag, default off); problems as `citation` review items | SIM-238 |

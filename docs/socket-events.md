@@ -187,8 +187,17 @@ as Word tracked changes (author "SimplerToday AI") and `trackedChanges` is
 `true`. Absent: a clean AI-built file, as before (setting off, a technical
 fallback, or a revision that rewrote most of the draft; in that last case
 `content` ends with one sentence saying so). `draftDocument.content` is the
-revised Markdown either way. The AI's tracked changes count as open changes,
-so the next revision is refused until the lawyer settles them.
+revised Markdown either way. The AI's tracked changes count as open changes;
+since SIM-245 the next revision accepts them first (with
+`DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` off it is refused until the lawyer
+settles them).
+
+SIM-245 changes no field. With `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` on
+(default) `draftRefusal.code: "open_changes"` is no longer sent: a base with
+pending tracked changes or comments is revised after its changes are accepted,
+the lawyer's comments are kept in the delivered file, and `content` ends with
+"N pending changes were accepted before revising." `latestVersion.openChanges`
+is still read but no longer refuses.
 
 SIM-230 adds `ai_response.draftReview?` (additive, `DraftReview` in
 `app/socket/schemas.py`): `{version, status: "complete" | "partial",

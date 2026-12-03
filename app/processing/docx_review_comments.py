@@ -479,26 +479,33 @@ class _Placer:
             # SIM-239: a fact comment covers the fact, not its whole run.
             _split_run_at(para, start)
             _split_run_at(para, end)
-        cid = self._comment(title, detail)
-        rs = etree.Element(W("commentRangeStart"))
-        rs.set(_ID, str(cid))
-        re_ = etree.Element(W("commentRangeEnd"))
-        re_.set(_ID, str(cid))
-        ref_run = etree.Element(_R)
-        ref = etree.SubElement(ref_run, _REFERENCE)
-        ref.set(_ID, str(cid))
-        hit = [r for s, e, r in para.spans if s < end and e > start] if end > start else []
-        if not hit:
-            # Zero-width range at the end of the paragraph.
-            para.p.append(rs)
-            para.p.append(re_)
-            para.p.append(ref_run)
-            return
-        first = _top_child(para.p, hit[0])
-        last = _top_child(para.p, hit[-1])
-        first.addprevious(rs)
-        last.addnext(re_)
-        re_.addnext(ref_run)
+        insert_comment_markers((para, start, end), self._comment(title, detail))
+
+
+def insert_comment_markers(target: Tuple[_Para, int, int], cid: Any) -> None:
+    """Range start/end markers and a reference run for comment ``cid`` around
+    ``target`` (whole runs; markers are direct children of the paragraph).
+    Also used by SIM-245 to re-anchor a lawyer's comment."""
+    para, start, end = target
+    rs = etree.Element(W("commentRangeStart"))
+    rs.set(_ID, str(cid))
+    re_ = etree.Element(W("commentRangeEnd"))
+    re_.set(_ID, str(cid))
+    ref_run = etree.Element(_R)
+    ref = etree.SubElement(ref_run, _REFERENCE)
+    ref.set(_ID, str(cid))
+    hit = [r for s, e, r in para.spans if s < end and e > start] if end > start else []
+    if not hit:
+        # Zero-width range at the end of the paragraph.
+        para.p.append(rs)
+        para.p.append(re_)
+        para.p.append(ref_run)
+        return
+    first = _top_child(para.p, hit[0])
+    last = _top_child(para.p, hit[-1])
+    first.addprevious(rs)
+    last.addnext(re_)
+    re_.addnext(ref_run)
 
 
 @dataclass(frozen=True)

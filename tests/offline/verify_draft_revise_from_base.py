@@ -13,7 +13,8 @@ Covers:
   1. schema      — the new request fields parse (camelCase and snake_case)
   2. revised     — ai_response carries draftDocument with draftId/baseVersion,
                    built from the lawyer's text; no draftRefusal
-  3. refusal     — open changes: draftRefusal with counts, no draftDocument,
+  3. refusal     — open changes with DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED
+                   off (SIM-245): draftRefusal with counts, no draftDocument,
                    draftStatus ready, no model call, no chips call
   4. unreadable  — base_unreadable refusal, no model call
   5. legacy      — no baseDocumentUrl: nothing downloaded, no new fields
@@ -73,6 +74,12 @@ fake Indian Kanoon functions, Vertex unconfigured, no HTTP):
  32. citations_view       — a view collaborator gets them without applyInstruction
  33. citations_disconnect — the buffered reply keeps the citation items
  34. citations_stop       — a stop during a lookup does not cancel the turn
+
+SIM-245 (revise with pending changes: accept, keep comments; flag on by default):
+ 35. pending_accepted     — a base with a pending deletion and a lawyer comment
+                            (and, separately, the backend's openChanges flag)
+                            is revised: draftDocument, no draftRefusal, the
+                            count sentence in content, the payload validates
 
 USAGE
     python tests/offline/verify_draft_revise_from_base.py
@@ -271,9 +278,13 @@ async def check_revised():
 
 
 async def check_refusal():
-    print("\n[3] Open changes")
-    _install(_docx(tracked=True, comment=True))
-    resp = await _run(_payload(draftId="draft_fictional_7", baseVersion=5, baseDocumentUrl=URL))
+    print("\n[3] Open changes (SIM-245 setting off)")
+    settings.draft_revise_with_pending_changes_enabled = False
+    try:
+        _install(_docx(tracked=True, comment=True))
+        resp = await _run(_payload(draftId="draft_fictional_7", baseVersion=5, baseDocumentUrl=URL))
+    finally:
+        settings.draft_revise_with_pending_changes_enabled = True
     check("draftRefusal open_changes with counts",
           (resp or {}).get("draftRefusal") == {"code": "open_changes", "trackedChanges": 1, "comments": 1},
           json.dumps((resp or {}).get("draftRefusal")))
@@ -997,11 +1008,13 @@ async def check_sources():
 async def check_sources_refusal():
     print("\n[27] SIM-239 refusal turn")
     _sources_on()
+    settings.draft_revise_with_pending_changes_enabled = False
     try:
         _install_sources(_docx(tracked=True, comment=True))
         resp = await _run(_payload(draftId="draft_fictional_7", baseVersion=5, baseDocumentUrl=URL))
     finally:
         _sources_on(False)
+        settings.draft_revise_with_pending_changes_enabled = True
     check("draftRefusal sent", bool((resp or {}).get("draftRefusal")))
     check("no draftSources", "draftSources" not in (resp or {}))
     check("no evidence read", EVIDENCE_READS == [])
@@ -1245,6 +1258,33 @@ async def check_citations_stop():
     check("the turn was not cancelled: reply sent", bool(resp))
     check("the reply carries the citation items", bool(_citation_items(resp)))
 
+async def check_pending_accepted():
+    print("\n[35] SIM-245 pending changes accepted, comments kept")
+    _install(_docx(tracked=True, comment=True))
+    resp = await _run(_payload(draftId="draft_fictional_7", baseVersion=5, baseDocumentUrl=URL))
+    content = (resp or {}).get("content") or ""
+    doc = (resp or {}).get("draftDocument") or {}
+    check("downloaded once", DOWNLOADS == [URL])
+    check("no draftRefusal", "draftRefusal" not in (resp or {}))
+    check("draftDocument from the lawyer's text", LAWYER_SENTENCE in (doc.get("content") or ""))
+    check("count sentence in content",
+          content.rstrip().endswith("1 pending change was accepted before revising."),
+          content[-80:])
+    check("count sentence not in the draft body",
+          "accepted before revising" not in (doc.get("content") or ""))
+    check("render model called", "render" in MODEL_CALLS, str(MODEL_CALLS))
+    check("payload validates", _validates(resp))
+
+    # The backend's own openChanges flag no longer refuses before download.
+    _install(_docx(tracked=True, comment=True))
+    resp = await _run(_payload(draftId="draft_fictional_7", latestVersion={
+        "version": 5, "url": URL, "openChanges": "open"}))
+    check("backend openChanges flag: downloaded, not refused",
+          DOWNLOADS == [URL] and "draftRefusal" not in (resp or {}),
+          json.dumps((resp or {}).get("draftRefusal")))
+    check("backend openChanges flag: payload validates", _validates(resp))
+
+
 CHECKS = [
     ("schema", check_schema),
     ("revised", check_revised),
@@ -1279,6 +1319,7 @@ CHECKS = [
     ("citations_view", check_citations_view),
     ("citations_disconnect", check_citations_disconnect),
     ("citations_stop", check_citations_stop),
+    ("pending_accepted", check_pending_accepted),
 ]
 
 
@@ -1297,6 +1338,8 @@ async def main():
     settings.draft_sources_docx_comments_enabled = False
     # SIM-238: off unless a citations group turns it on (default false).
     settings.draft_citation_check_enabled = False
+    # SIM-245: on (its default); the refusal groups turn it off.
+    settings.draft_revise_with_pending_changes_enabled = True
     for _, fn in CHECKS:
         if asyncio.iscoroutinefunction(fn):
             await fn()

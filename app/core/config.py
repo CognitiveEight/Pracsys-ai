@@ -422,6 +422,13 @@ class Settings(BaseSettings):
     # the base's blocks (changed or removed / all) comes as a clean file.
     draft_revisions_as_tracked_changes: bool = False
     draft_tracked_changes_max_changed_ratio: float = 0.4
+    # SIM-245: a revision of a draft whose latest version has pending tracked
+    # changes or lawyer comments no longer refuses. The changes are accepted
+    # first, every non-AI comment (replies included) is kept in the delivered
+    # file, and the reply says how many changes were accepted. False restores
+    # the SIM-219 `open_changes` refusal. Deploy the backend guard change
+    # (no DRAFT_HAS_OPEN_CHANGES) first, then this.
+    draft_revise_with_pending_changes_enabled: bool = True
     # SIM-230: a review after every delivered draft (free checks plus one
     # routed model call, task "draft_review") returned as ai_response.draftReview.
     # ENABLED=false removes the field; AI_ENABLED=false keeps the free checks

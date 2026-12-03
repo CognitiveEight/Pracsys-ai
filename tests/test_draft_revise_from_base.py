@@ -230,7 +230,16 @@ async def test_clean_base_is_revised_from_the_lawyers_version(monkeypatch, fakes
     assert fakes.saved and FAKE_URL not in json.dumps(fakes.saved[-1], default=str)
 
 
+def _refusal_mode(monkeypatch):
+    """SIM-245: these tests cover the SIM-219 refusal, which is what
+    DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED=false restores."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "draft_revise_with_pending_changes_enabled", False)
+
+
 async def test_open_changes_refuse_without_a_model_call(monkeypatch, fakes):
+    _refusal_mode(monkeypatch)
     _stub_download(monkeypatch, fakes, data=_with_tracked_change(_lawyer_docx()))
     turn = await _turn(draftId="draft_fictional_1", baseVersion=3, baseDocumentUrl=FAKE_URL)
 
@@ -347,6 +356,7 @@ async def test_base64_digest_is_accepted(monkeypatch, fakes):
 
 
 async def test_backend_open_changes_flag_refuses_before_download(monkeypatch, fakes):
+    _refusal_mode(monkeypatch)
     _stub_download(monkeypatch, fakes, data=_lawyer_docx())
     turn = await _turn(**_latest_fields(version=3, url=FAKE_URL, openChanges=True))
     assert fakes.downloads == []
@@ -488,6 +498,7 @@ async def test_ai_comments_do_not_block_and_are_stripped(monkeypatch, fakes):  #
 
 
 async def test_refusal_counts_lawyer_comments_only(monkeypatch, fakes):  # AC-27
+    _refusal_mode(monkeypatch)
     data = _with_lawyer_comments(
         _with_review_comments(_lawyer_docx(), 3), ["Fictional Lawyer", "Fictional Colleague"])
     _stub_download(monkeypatch, fakes, data=data)
@@ -497,6 +508,7 @@ async def test_refusal_counts_lawyer_comments_only(monkeypatch, fakes):  # AC-27
 
 
 async def test_reply_in_ai_thread_blocks(monkeypatch, fakes):  # AC-28
+    _refusal_mode(monkeypatch)
     data = _with_lawyer_comments(
         _with_review_comments(_lawyer_docx(), 1), ["Fictional Lawyer"], parent_of_first=True)
     _stub_download(monkeypatch, fakes, data=data)

@@ -647,6 +647,31 @@ def _tracked_revisions_enabled() -> bool:
     return bool(getattr(_settings, "draft_revisions_as_tracked_changes", False))
 
 
+def _draft_review_enabled() -> bool:
+    """SIM-230 switch: a review after every delivered draft."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_review_enabled", True))
+
+
+def _review_for_document(
+    session_state: Dict[str, Any], draft_document: Any
+) -> Optional[Dict[str, Any]]:
+    """The stored review when it describes ``draft_document``'s version (SIM-230).
+
+    The same echo rule ``draftDocument`` follows: a later turn that shows the
+    same version shows the same review; any other version shows none.
+    """
+    if not _draft_review_enabled() or not isinstance(draft_document, dict):
+        return None
+    review = session_state.get("last_draft_review")
+    if not isinstance(review, dict):
+        return None
+    if _as_int(review.get("version")) != _as_int(draft_document.get("version")):
+        return None
+    return review
+
+
 def _docx_delivery_fields(markdown: str, download_url: Optional[str]) -> Dict[str, Any]:
     """Additive ``draftDocument`` fields (SIM-202).
 
@@ -4861,6 +4886,8 @@ class DraftingAgent:
             "draftStatus": session_state.get("draft_status") or "gathering_info",
             "openQuestions": list(session_state.get("open_questions") or []),
             "draftDocument": draft_document,
+            # SIM-230: the review of the version returned, when there is one.
+            "draftReview": _review_for_document(session_state, draft_document),
             "isDraft": is_draft_delivery,
             "session_state": session_state,
         }
@@ -7538,6 +7565,9 @@ OUTPUT FORMAT:
         session_state["current_draft_version"] = new_version
         session_state["last_draft_markdown"] = translated
         session_state["last_draft_document"] = translated_doc
+        # SIM-230: the stored review describes the previous (untranslated)
+        # version; a translation gets no review.
+        session_state.pop("last_draft_review", None)
         session_state["last_assistant_message"] = translated
         session_state["open_questions"] = []
         # Per-turn delivery flag — consumed in handle_turn so BE marks
@@ -9012,37 +9042,84 @@ OUTPUT FORMAT:
         # SIM-220: on a revision of the lawyer's own file, the file comes back
         # with the AI's edits as tracked changes. Any fallback builds the
         # clean file below, exactly as SIM-219 does.
-        download_url: Optional[str] = None
-        tracked_changes = False
-        tracked_reason: Optional[str] = None
-        if revision_base is not None:
-            download_url, tracked_changes, tracked_reason = await self._export_tracked_revision(
-                base_docx=revision_base[0],
-                base_markdown=revision_base[1],
-                revised_markdown=markdown,
-                workspace_id=session_state.get("workspace_id") or "",
+        async def _export() -> Tuple[Optional[str], bool, Optional[str]]:
+            url: Optional[str] = None
+            tracked = False
+            reason: Optional[str] = None
+            if revision_base is not None:
+                url, tracked, reason = await self._export_tracked_revision(
+                    base_docx=revision_base[0],
+                    base_markdown=revision_base[1],
+                    revised_markdown=markdown,
+                    workspace_id=session_state.get("workspace_id") or "",
+                )
+            elif mode == "revision" and _TURN_REVISION_BASE.get() is not None:
+                logger.info(
+                    "draft_tracked_changes outcome=off inserted=0 deleted=0 "
+                    "changed_blocks=0 unmatched=0 reason=setting_off"
+                )
+            if url is None:
+                url = await self._export_draft_docx(
+                    markdown=markdown,
+                    draft_title=draft_title,
+                    tpl=tpl,
+                    user_id=user_id,
+                    template_id=template_id,
+                    workspace_id=session_state.get("workspace_id") or "",
+                    actionable_id=session_state.get("actionable_id") or "",
+                    version=new_version,
+                    role=role,
+                    case_summary=case_summary,
+                    case_facts_brief=case_facts,
+                    gathered_facts=gathered,
+                    lawyer_instructions=lawyer_instructions,
+                )
+            return url, tracked, reason
+
+        template_document_type = (
+            (tpl or {}).get("document_type")
+            or session_state.get("template_document_type")
+            or ""
+        )
+        document_class = infer_document_class(draft_title, template_document_type)
+        stray = (
+            _unsupported_draft_citations(markdown)
+            if document_class == DOC_CLASS_CORRESPONDENCE
+            else []
+        )
+
+        # SIM-230: the review runs alongside the export, both awaited by this
+        # turn (no detached task), so a cancelled turn cancels both.
+        review: Optional[Dict[str, Any]] = None
+        if _draft_review_enabled():
+            from app.langgraph.draft_review import review_draft
+
+            (download_url, tracked_changes, tracked_reason), review = await asyncio.gather(
+                _export(),
+                review_draft(
+                    markdown=markdown,
+                    version=new_version,
+                    role=role,
+                    draft_title=draft_title,
+                    document_type=template_document_type,
+                    document_class=document_class,
+                    structure_outline=session_state.get("structure_outline") or [],
+                    interactive_variables=(tpl or {}).get("interactive_variables") or [],
+                    gathered_facts=gathered if isinstance(gathered, dict) else {},
+                    is_filled=self._is_filled_value,
+                    unsupported_citations=stray,
+                    citation_budget=_CORRESPONDENCE_CITATION_BUDGET,
+                    template_tone=template_tone,
+                    filing_context=filing_context,
+                    guardrail_level=guardrail_level,
+                    case_summary=case_summary,
+                    case_facts_brief=case_facts,
+                    applicable_laws_brief=case_context.get("applicable_laws_brief") or "",
+                    draft_language=session_state.get("draft_language"),
+                ),
             )
-        elif mode == "revision" and _TURN_REVISION_BASE.get() is not None:
-            logger.info(
-                "draft_tracked_changes outcome=off inserted=0 deleted=0 "
-                "changed_blocks=0 unmatched=0 reason=setting_off"
-            )
-        if download_url is None:
-            download_url = await self._export_draft_docx(
-                markdown=markdown,
-                draft_title=draft_title,
-                tpl=tpl,
-                user_id=user_id,
-                template_id=template_id,
-                workspace_id=session_state.get("workspace_id") or "",
-                actionable_id=session_state.get("actionable_id") or "",
-                version=new_version,
-                role=role,
-                case_summary=case_summary,
-                case_facts_brief=case_facts,
-                gathered_facts=gathered,
-                lawyer_instructions=lawyer_instructions,
-            )
+        else:
+            download_url, tracked_changes, tracked_reason = await _export()
 
         draft_document = {
             "title": draft_title,
@@ -9074,13 +9151,7 @@ OUTPUT FORMAT:
         # a notice stacked with sections is the regression this class exists to
         # prevent. Log-only — the draft ships either way and the lawyer stays
         # in control of the document's content.
-        if infer_document_class(
-            draft_title,
-            (tpl or {}).get("document_type")
-            or session_state.get("template_document_type")
-            or "",
-        ) == DOC_CLASS_CORRESPONDENCE:
-            stray = _unsupported_draft_citations(markdown)
+        if document_class == DOC_CLASS_CORRESPONDENCE:
             if len(stray) > _CORRESPONDENCE_CITATION_BUDGET:
                 logger.warning(
                     "Correspondence draft carries {} non-load-bearing "
@@ -9095,6 +9166,12 @@ OUTPUT FORMAT:
         session_state["current_draft_version"] = new_version
         session_state["last_draft_markdown"] = markdown
         session_state["last_draft_document"] = draft_document
+        if review is not None:
+            # Saved with the session (drafting_session cache kind, erased by
+            # the workspace purge); echoed while this version is on screen.
+            session_state["last_draft_review"] = review
+        else:
+            session_state.pop("last_draft_review", None)
         session_state["last_assistant_message"] = markdown
         if tracked_reason == TRACKED_REASON_TOO_MANY:
             # Tell the lawyer why this revision is a clean file, not
@@ -9209,6 +9286,8 @@ OUTPUT FORMAT:
         session_state["draft_status"] = "ready"
         session_state["current_draft_version"] = new_version
         session_state["last_draft_document"] = draft_document
+        # SIM-230: a re-export is a new version with no review of its own.
+        session_state.pop("last_draft_review", None)
         session_state["last_assistant_message"] = markdown
         session_state["open_questions"] = []
         session_state["_draft_just_delivered"] = True

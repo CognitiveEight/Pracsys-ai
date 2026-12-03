@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SIM-230: the Drafting Assistant reviews every draft and says what is
+  still needed.** After each delivered draft or revision the lawyer gets a
+  readiness score (0-100) and a short, prioritised list of suggestions: free
+  checks (unfilled placeholders, required template fields with no value,
+  missing template sections, decorative citations in correspondence, wrong
+  table totals, and standard parts such as prayer, verification, signature
+  and date/place for drafts without a template outline) plus one AI review
+  (missing legal requisites, facts in the case brief the draft does not use,
+  annexure gaps, inconsistencies, formatting), at most 8 AI items, each
+  checked in code and any case fact grounded in the case brief. Each
+  suggestion carries an `applyInstruction`; sending it back as the next chat
+  message makes the next version through the normal revision path. The AI
+  review runs alongside the Word export and is bounded by a timeout; a
+  timeout, model error, block or unparseable reply falls back to the free
+  checks (`status: partial`) and never delays or fails the draft beyond it.
+  Translations and finalize re-exports get no review. One billed model call
+  per draft (route key `draft_review`), reported in the same `ai_response`
+  `metadata`. One `draft_review` log line per draft (counts only).
+  **Socket payload change (additive):** `ai_response` gains optional
+  `draftReview` `{version, status, score, suggestions[]}` on
+  DRAFTING_ASSISTANT replies that carry `draftDocument`; a `view`
+  collaborator gets it without `applyInstruction`. No inbound change, no new
+  event; consumers that ignore unknown fields are unaffected. Backend and
+  frontend need a linked ticket to store and render it. New optional env:
+  `DRAFT_REVIEW_ENABLED` (true), `DRAFT_REVIEW_AI_ENABLED` (true),
+  `DRAFT_REVIEW_TIMEOUT_SECONDS` (45). `make e2e` and a manual drafting check
+  against a connected backend are required before release.
+
 ### Fixed
 
 - **SIM-229: a template's "Page X of Y" footer counts the pages again.** A

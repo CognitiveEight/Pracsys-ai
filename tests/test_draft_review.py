@@ -1,0 +1,771 @@
+"""SIM-230: AI review suggestions after every delivered draft.
+
+Free checks are pure and tested directly; the AI layer runs against a fake
+``gemini_client.generate`` (dispatched on ``task``); ``_render_and_attach``
+and the chat handler run for real with the render, the export, the session
+store and the socket stubbed. No model, Qdrant, GCS or backend is called.
+Fictional data only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from loguru import logger
+
+from app.ai import usage as usage_mod
+from app.ai.gemini_client import gemini_client
+from app.ai.usage import begin_usage, record_usage, reset_usage
+from app.core.config import settings
+from app.langgraph import draft_review as R
+from app.langgraph.drafting_agent import (
+    DRAFTING_SESSION_CACHE_KIND,
+    _check_totals,
+    drafting_agent,
+)
+from app.prompts.drafting import DOC_CLASS_CORRESPONDENCE, DOC_CLASS_FILING
+from app.socket.schemas import AIResponsePayload, DraftReview, UserMessageRequestPayload
+
+WS = "ws_fictional_sim230"
+OWNER = "user_fictional_owner"
+CHAT = "chat_fictional_sim230"
+
+CASE_SUMMARY = (
+    "Fictional Widgets Pvt Ltd supplied 40 sample widgets to Imaginary Traders "
+    "on 3 March 2026 against invoice FW-0001 for Rs 1,20,000, which remains unpaid."
+)
+CASE_FACTS = "Delivery challan DC-17 was signed by the buyer's store clerk on 4 March 2026."
+
+NOTICE_MD = """# LEGAL NOTICE
+
+To,
+<Noticee Name>
+<Noticee Address>
+
+Dear Sir,
+
+1. My client supplied fictional widgets to you under invoice FW-0001.
+
+2. You are called upon to pay the outstanding amount within fifteen days.
+
+Yours faithfully,
+
+Advocate for the Sender
+
+Place: Fictional City
+Date: <Issuance Date>
+"""
+
+CLEAN_NOTICE_MD = """# LEGAL NOTICE
+
+To,
+Imaginary Traders
+
+Dear Sir,
+
+1. My client supplied fictional widgets to you under invoice FW-0001.
+
+Yours faithfully,
+
+Advocate for the Sender
+
+Place: Fictional City
+Date: 10 March 2026
+"""
+
+
+def _ai_item(n, *, category="legal_requisite", severity="medium", **extra):
+    item = {
+        "category": category,
+        "severity": severity,
+        "title": "Fictional gap number {}".format(n),
+        "detail": "The draft does not address fictional point {}.".format(n),
+        "applyInstruction": "Revise the draft to address fictional point {}.".format(n),
+    }
+    item.update(extra)
+    return item
+
+
+def _ai_json(items):
+    return json.dumps({"suggestions": items})
+
+
+class _Model:
+    """Fake gemini_client.generate: the review call vs everything else."""
+
+    def __init__(self):
+        self.review_response = _ai_json([])
+        self.review_calls = []
+        self.other_calls = []
+        self.review_cost = 0.0
+        self.before_review = None  # optional coroutine factory
+
+    async def generate(self, prompt="", *args, **kwargs):
+        if kwargs.get("task") == "draft_review":
+            self.review_calls.append({"prompt": prompt, **kwargs})
+            if self.before_review is not None:
+                await self.before_review()
+            if self.review_cost:
+                record_usage(100, 50, model="fictional-model", cost=self.review_cost)
+            resp = self.review_response
+            return resp() if callable(resp) else resp
+        self.other_calls.append(kwargs.get("task"))
+        return json.dumps({"action": "revise_draft",
+                           "params": {"revision_instruction": "Add a demand."},
+                           "assistant_message": "", "reasoning": "edit"})
+
+
+@pytest.fixture
+def model(monkeypatch):
+    m = _Model()
+    monkeypatch.setattr(gemini_client, "generate", m.generate)
+    monkeypatch.setattr(settings, "draft_review_enabled", True)
+    monkeypatch.setattr(settings, "draft_review_ai_enabled", True)
+    monkeypatch.setattr(settings, "draft_review_timeout_seconds", 5.0)
+    monkeypatch.setattr(settings, "draft_totals_fix", False)
+    monkeypatch.setattr(settings, "draft_revisions_as_tracked_changes", False)
+    return m
+
+
+class _Agent:
+    """Stubs for running the real _render_and_attach / handle_turn."""
+
+    def __init__(self, monkeypatch, render_md=NOTICE_MD, tpl=None):
+        self.render_md = render_md
+        self.exports = 0
+        self.export_gate = None  # awaited inside the export, if set
+        self.session = {}
+        self.saved = []
+
+        async def _render(prompt="", *_a, **_kw):
+            return self.render_md() if callable(self.render_md) else self.render_md
+
+        async def _export(**_kw):
+            self.exports += 1
+            if self.export_gate is not None:
+                await asyncio.wait_for(self.export_gate.wait(), timeout=2)
+            return None
+
+        async def _get_template(**_kw):
+            return tpl
+
+        async def _load(**_kw):
+            return self.session
+
+        async def _save(**kw):
+            self.saved.append({"kind": DRAFTING_SESSION_CACHE_KIND,
+                               "state": json.loads(json.dumps(kw.get("session_state")))})
+
+        monkeypatch.setattr(gemini_client, "generate_longform", _render)
+        monkeypatch.setattr(drafting_agent, "_export_draft_docx", _export)
+        monkeypatch.setattr(drafting_agent, "get_template", _get_template)
+        monkeypatch.setattr(drafting_agent, "_load_session_state", _load)
+        monkeypatch.setattr(drafting_agent, "_save_session_state", _save)
+
+
+def _state(**extra):
+    state = {
+        "draft_title": "Legal Notice for Recovery",
+        "source": "blank",
+        "draft_status": "ready",
+        "current_draft_version": 2,
+        "gathered_facts": {},
+        "workspace_id": WS,
+        "actionable_id": "draft_session_fictional",
+        "user_id": OWNER,
+        "last_draft_markdown": CLEAN_NOTICE_MD,
+        "last_draft_document": {"title": "Legal Notice for Recovery", "format": "markdown",
+                                "content": CLEAN_NOTICE_MD, "version": 2},
+    }
+    state.update(extra)
+    return state
+
+
+def _ctx(role="PETITIONER"):
+    return {"role": role, "case_summary": CASE_SUMMARY, "case_facts_brief": CASE_FACTS,
+            "applicable_laws_brief": "", "user_id": OWNER}
+
+
+async def _render(state, *, mode="revision"):
+    return await drafting_agent._render_and_attach(
+        case_context=_ctx(), session_state=state, lawyer_instructions=None,
+        mode_override=mode, revision_instruction="Tighten the demand.",
+    )
+
+
+def _by_category(items):
+    return {i["category"]: i for i in items}
+
+
+# ---------------------------------------------------------------- free checks
+
+
+def test_placeholders_exclude_total_markers():
+    md = "# NOTICE\n\nPay <Amount Due> to <Bank Name>.\n\n| A | B |\n| --- | --- |\n" \
+         "| Total | **10** <check total: 12> |\n"
+    items = _by_category(R.deterministic_findings(md))
+    ph = items["placeholder"]
+    assert ph["severity"] == "high"
+    assert "<Amount Due>" in ph["detail"] and "<Bank Name>" in ph["detail"]
+    assert "check total" not in ph["detail"].lower()
+    assert ph["title"].startswith("2 ")
+    assert "totals" in items
+
+
+def test_residual_blank_forms():
+    md = "# NOTICE\n\nName: {{client_name}}\n\nAccount: ________\n\nRef: XXXX-XXXX\n"
+    ph = _by_category(R.deterministic_findings(md))["placeholder"]
+    assert "{{…}}" in ph["detail"] and "____" in ph["detail"] and "XXXX" in ph["detail"]
+
+
+def test_missing_required_field_merged():
+    md = "# NOTICE\n\nThe dues of <Outstanding Amount> remain unpaid by <Noticee Name>.\n"
+    variables = [{"id": "outstanding_amount", "label": "Outstanding Amount",
+                  "question": "What amount is still unpaid under the invoice?",
+                  "required": True}]
+    items = _by_category(R.deterministic_findings(
+        md, interactive_variables=variables, gathered_facts={},
+        is_filled=drafting_agent._is_filled_value, structure_outline=["Notice"]))
+    mf = items["missing_field"]
+    assert mf["severity"] == "high"
+    assert "What amount is still unpaid under the invoice?" in mf["applyInstruction"]
+    # The label is reported once, under missing_field.
+    assert "Outstanding Amount" not in items["placeholder"]["detail"]
+    assert "<Noticee Name>" in items["placeholder"]["detail"]
+
+
+def test_optional_field_not_flagged():
+    variables = [
+        {"id": "reference_no", "label": "Reference No", "question": "Any reference?",
+         "required": False},
+        {"id": "sender_name", "label": "Sender Name", "question": "Who sends it?"},
+    ]
+    items = R.deterministic_findings(
+        CLEAN_NOTICE_MD, interactive_variables=variables,
+        gathered_facts={"sender_name": "Fictional Widgets Pvt Ltd"},
+        is_filled=drafting_agent._is_filled_value)
+    assert "missing_field" not in _by_category(items)
+
+
+def test_missing_outline_section():
+    md = ("# WRITTEN STATEMENT\n\n**Preliminary Objections**\n\nText.\n\n"
+          "PARAWISE REPLY\n\nText.\n\n## Prayer\n\nText.\n")
+    outline = ["Preliminary Objections", "Parawise Reply", "Prayer", "Verification"]
+    items = _by_category(R.deterministic_findings(md, structure_outline=outline))
+    ms = items["missing_section"]
+    assert "Verification" in ms["detail"]
+    for present in ("Preliminary Objections", "Parawise Reply", "Prayer"):
+        assert present not in ms["detail"]
+    assert ms["title"].startswith("1 ")
+
+
+COURT_MD = """# IN THE COURT OF THE CIVIL JUDGE, FICTIONAL CITY
+
+## PLAINT UNDER ORDER VII RULE 1 CPC
+
+1. The plaintiff supplied fictional widgets (Annexure P-1).
+
+Advocate for the Plaintiff
+
+Place: Fictional City
+Date: 10 March 2026
+"""
+
+
+def test_standard_parts_court_filing():
+    items = _by_category(R.deterministic_findings(COURT_MD, draft_title="Plaint for Recovery"))
+    sp = items["standard_part"]
+    assert "prayer" in sp["detail"] and "verification" in sp["detail"]
+    assert "annexure index" in sp["detail"]  # the draft mentions an annexure
+
+
+def test_standard_parts_skipped_with_outline():
+    items = R.deterministic_findings(
+        COURT_MD, draft_title="Plaint for Recovery",
+        structure_outline=["In the court of the civil judge", "Plaint under order vii rule 1 cpc"])
+    assert "standard_part" not in _by_category(items)
+
+
+def test_standard_parts_by_family():
+    notice = "# LEGAL NOTICE\n\nDear Sir,\n\n1. Pay the dues.\n\nYours faithfully,\n\nAdvocate\n"
+    n_items = _by_category(R.deterministic_findings(notice, draft_title="Legal Notice"))
+    detail = n_items["standard_part"]["detail"]
+    assert "date/place" in detail
+    assert "prayer" not in detail and "verification" not in detail
+
+    affidavit = ("# AFFIDAVIT\n\nI, the deponent, state as follows.\n\n1. Facts.\n\n"
+                 "DEPONENT\n\nPlace: Fictional City\nDate: 10 March 2026\n")
+    a_items = _by_category(R.deterministic_findings(affidavit, draft_title="Affidavit in Support"))
+    assert "verification" in a_items["standard_part"]["detail"]
+
+
+def test_citation_scope():
+    stray = ["Section 1 of the Fictional Act", "Section 2 of the Fictional Act",
+             "Section 3 of the Fictional Act", "Section 4 of the Fictional Act"]
+    corr = R.deterministic_findings(CLEAN_NOTICE_MD, document_class=DOC_CLASS_CORRESPONDENCE,
+                                    unsupported_citations=stray, citation_budget=3)
+    filing = R.deterministic_findings(CLEAN_NOTICE_MD, document_class=DOC_CLASS_FILING,
+                                      unsupported_citations=stray, citation_budget=3)
+    within = R.deterministic_findings(CLEAN_NOTICE_MD, document_class=DOC_CLASS_CORRESPONDENCE,
+                                      unsupported_citations=stray[:3], citation_budget=3)
+    assert _by_category(corr)["citation"]["severity"] == "low"
+    assert "citation" not in _by_category(filing)
+    assert "citation" not in _by_category(within)
+
+
+TABLE_MD = ("# STATEMENT OF ACCOUNT\n\n| Item | Amount |\n| --- | --- |\n| Principal | 1,000 |\n"
+            "| Interest | 200 |\n| Total | 1,500 |\n")
+
+
+def test_totals_items(monkeypatch):
+    monkeypatch.setattr(settings, "draft_totals_fix", False)
+    flagged = _check_totals(TABLE_MD)
+    assert "<check total:" in flagged
+    assert "totals" in _by_category(R.deterministic_findings(flagged))
+    monkeypatch.setattr(settings, "draft_totals_fix", True)
+    fixed = _check_totals(TABLE_MD)
+    assert "<check total:" not in fixed
+    assert "totals" not in _by_category(R.deterministic_findings(fixed))
+
+
+# ---------------------------------------------------------------- AI layer
+
+
+async def _review(md=NOTICE_MD, **kw):
+    args = dict(markdown=md, version=3, role="PETITIONER", draft_title="Legal Notice",
+                case_summary=CASE_SUMMARY, case_facts_brief=CASE_FACTS)
+    args.update(kw)
+    return await R.review_draft(**args)
+
+
+async def test_ai_items_merged_and_ordered(model):
+    model.review_response = _ai_json(
+        [_ai_item(1, severity="high"), _ai_item(2, severity="low"), _ai_item(3),
+         _ai_item(4, category="consistency"), _ai_item(5, category="formatting", severity="low")])
+    review = await _review()
+    assert review["status"] == "complete"
+    ai = [s for s in review["suggestions"] if s["source"] == "ai"]
+    assert len(ai) == 5
+    rank = {"high": 0, "medium": 1, "low": 2}
+    keys = [(rank[s["severity"]], 0 if s["source"] == "check" else 1)
+            for s in review["suggestions"]]
+    assert keys == sorted(keys)
+    DraftReview(**review)
+
+
+async def test_ungrounded_fact_dropped(model):
+    model.review_response = _ai_json([
+        _ai_item(1, category="missing_fact", evidence="a cheque of Rs 9,99,999 bounced"),
+        _ai_item(2, category="missing_fact"),  # no evidence at all
+        _ai_item(3, category="missing_fact", evidence="Delivery challan DC-17 was signed"),
+    ])
+    items, status, dropped = await R.ai_review(
+        markdown=CLEAN_NOTICE_MD, findings=[], role="PETITIONER", draft_title="Legal Notice",
+        document_type="", template_tone="", filing_context="", guardrail_level="",
+        case_summary=CASE_SUMMARY, case_facts_brief=CASE_FACTS, applicable_laws_brief="",
+        draft_language=None, timeout_seconds=5)
+    assert status == "ok" and dropped == 2
+    assert [i["title"] for i in items] == ["Fictional gap number 3"]
+    assert "evidence" not in items[0]
+
+
+async def test_ai_dedupe_and_validation(model):
+    model.review_response = _ai_json([
+        _ai_item(1, category="placeholder", severity="high"),  # repeats a free check
+        _ai_item(2, category="weather"),                       # unknown category
+        _ai_item(3, severity="urgent"),                        # unknown severity
+        _ai_item(4, title="x" * 200),                          # over the length cap
+        _ai_item(5),
+        _ai_item(5),                                           # same title again
+    ])
+    review = await _review()
+    ai = [s for s in review["suggestions"] if s["source"] == "ai"]
+    assert [s["title"] for s in ai] == ["Fictional gap number 5"]
+    assert {s["category"] for s in review["suggestions"] if s["source"] == "check"} >= {
+        "placeholder"}
+
+
+async def test_ai_cap(model):
+    model.review_response = _ai_json([_ai_item(n) for n in range(12)])
+    review = await _review(md=CLEAN_NOTICE_MD)
+    assert len([s for s in review["suggestions"] if s["source"] == "ai"]) == R.MAX_AI_ITEMS
+
+
+def test_score_and_ids():
+    findings = [{"category": "placeholder", "severity": "high", "title": "a", "detail": "a",
+                 "applyInstruction": "a", "source": "check"}]
+    ai_items = [
+        {"category": "consistency", "severity": "medium", "title": "b", "detail": "b",
+         "applyInstruction": "b", "source": "ai"},
+        {"category": "formatting", "severity": "low", "title": "c", "detail": "c",
+         "applyInstruction": "c", "source": "ai"},
+    ]
+    review = R.build_review(version=7, findings=findings, ai_items=ai_items, ai_status="ok")
+    assert review["score"] == 100 - 15 - 7 - 3
+    assert [s["id"] for s in review["suggestions"]] == ["r7-1", "r7-2", "r7-3"]
+    assert all("evidence" not in s for s in review["suggestions"])
+    assert R.build_review(version=1, findings=[], ai_items=[], ai_status="ok")["score"] == 100
+    many = findings * 8
+    floor = R.build_review(version=1, findings=many, ai_items=[], ai_status="timeout")
+    assert floor["score"] == 0 and floor["status"] == "partial"
+
+
+async def test_prompt_role_and_framing(model):
+    await _review(role="RESPONDENT")
+    prompt = model.review_calls[0]["prompt"]
+    assert "RESPONDENT" in prompt
+    assert "BNS/BNSS/BSA" in prompt and "CPC" in prompt
+    assert "unfilled placeholder" in prompt  # free-check findings are listed
+    assert "Imaginary Traders" in prompt  # the case brief, not the users
+    for user_data in ("askedBy", "participant", OWNER, "Nina Fictional"):
+        assert user_data not in prompt
+    assert "IPC" in R.DRAFT_REVIEW_INSTRUCTION and "superseded" in R.DRAFT_REVIEW_INSTRUCTION
+
+
+async def test_single_routed_call(model):
+    await _review()
+    assert len(model.review_calls) == 1
+    call = model.review_calls[0]
+    assert call["task"] == "draft_review"
+    assert call["response_mime_type"] == "application/json"
+    assert isinstance(call.get("response_schema"), dict)
+
+
+async def test_timeout_falls_back(model, monkeypatch):
+    monkeypatch.setattr(settings, "draft_review_timeout_seconds", 0.2)
+
+    async def _slow():
+        await asyncio.sleep(5)
+
+    model.before_review = _slow
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    review = await _review()
+    assert loop.time() - started < 2.0
+    assert review["status"] == "partial"
+    assert review["suggestions"] and all(s["source"] == "check" for s in review["suggestions"])
+
+
+async def test_blocked_is_final(model):
+    model.review_response = ""
+    findings = R.deterministic_findings(NOTICE_MD)
+    items, status, _ = await R.ai_review(
+        markdown=NOTICE_MD, findings=findings, role="PETITIONER", draft_title="Legal Notice",
+        document_type="", template_tone="", filing_context="", guardrail_level="",
+        case_summary=CASE_SUMMARY, case_facts_brief=CASE_FACTS, applicable_laws_brief="",
+        draft_language=None, timeout_seconds=5)
+    assert status == "blocked" and items == []
+    assert len(model.review_calls) == 1
+    review = await _review()
+    assert review["status"] == "partial"
+
+
+@pytest.mark.parametrize("raw", ["not json at all", json.dumps({"suggestions": "none"}),
+                                 json.dumps(42)])
+async def test_invalid_json_falls_back(model, raw):
+    model.review_response = raw
+    findings = R.deterministic_findings(NOTICE_MD)
+    _, status, _ = await R.ai_review(
+        markdown=NOTICE_MD, findings=findings, role="PETITIONER", draft_title="Legal Notice",
+        document_type="", template_tone="", filing_context="", guardrail_level="",
+        case_summary=CASE_SUMMARY, case_facts_brief=CASE_FACTS, applicable_laws_brief="",
+        draft_language=None, timeout_seconds=5)
+    assert status == "invalid"
+    assert (await _review())["status"] == "partial"
+
+
+async def test_error_sentinel_falls_back(model):
+    model.review_response = "Error generating response: 429 fictional quota"
+    review = await _review()
+    assert review["status"] == "partial"
+    assert all(s["source"] == "check" for s in review["suggestions"])
+
+
+async def test_cancelled_error_propagates(model):
+    lines = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="WARNING")
+    started = asyncio.Event()
+
+    async def _hang():
+        started.set()
+        await asyncio.sleep(30)
+
+    model.before_review = _hang
+    try:
+        task = asyncio.ensure_future(_review())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        logger.remove(sink)
+    assert any("draft_review cancelled" in line for line in lines)
+
+
+async def test_ai_layer_off(model, monkeypatch):
+    monkeypatch.setattr(settings, "draft_review_ai_enabled", False)
+    review = await _review()
+    assert model.review_calls == []
+    assert review["status"] == "partial"
+    assert review["suggestions"] and all(s["source"] == "check" for s in review["suggestions"])
+
+
+async def test_non_english_partial(model):
+    md = NOTICE_MD + "\n<check total: 1,000>\n"
+    review = await _review(md=md, draft_language="Hindi", structure_outline=["Missing Bit"],
+                           interactive_variables=[{"id": "x", "label": "X Field"}])
+    assert model.review_calls == []
+    assert review["status"] == "partial"
+    assert {s["category"] for s in review["suggestions"]} == {"placeholder", "totals"}
+
+
+async def test_oversize_skips_ai(model):
+    md = NOTICE_MD + ("\n\nFictional paragraph." * 7000)
+    assert len(md) > R.DRAFT_REVIEW_MAX_DRAFT_CHARS
+    review = await _review(md=md)
+    assert model.review_calls == []
+    assert review["status"] == "partial"
+
+
+# ---------------------------------------------------------------- the agent
+
+
+async def test_render_stores_review(model, monkeypatch):
+    agent = _Agent(monkeypatch)
+    gate = asyncio.Event()
+    agent.export_gate = gate  # the export waits until the review has started
+
+    async def _release():
+        gate.set()
+
+    model.before_review = _release
+    model.review_response = _ai_json([_ai_item(1)])
+    state = await _render(_state())
+    review = state["last_draft_review"]
+    assert state["current_draft_version"] == 3
+    assert review["version"] == 3 and review["status"] == "complete"
+    assert agent.exports == 1 and len(model.review_calls) == 1
+
+
+async def test_failed_render_no_review(model, monkeypatch):
+    agent = _Agent(monkeypatch, render_md="")
+    state = await _render(_state())
+    assert "last_draft_review" not in state and model.review_calls == [] and agent.exports == 0
+
+    async def _boom(*_a, **_kw):
+        raise RuntimeError("fictional render failure")
+
+    monkeypatch.setattr(gemini_client, "generate_longform", _boom)
+    state = await _render(_state())
+    assert "last_draft_review" not in state and model.review_calls == []
+
+
+async def test_feature_off(model, monkeypatch):
+    monkeypatch.setattr(settings, "draft_review_enabled", False)
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+    turn = await drafting_agent.handle_turn(
+        user_message="Add a demand paragraph.", case_context=_ctx(),
+        request_fields={"actionableId": "draft_session_fictional", "workspaceId": WS,
+                        "userId": OWNER},
+        conversation_history=[])
+    assert turn["draftDocument"] and turn["draftReview"] is None
+    assert model.review_calls == []
+    assert "last_draft_review" not in agent.session
+
+
+async def _turn(message):
+    return await drafting_agent.handle_turn(
+        user_message=message, case_context=_ctx(),
+        request_fields={"actionableId": "draft_session_fictional", "workspaceId": WS,
+                        "userId": OWNER},
+        conversation_history=[])
+
+
+async def test_review_echoed_with_same_version(model, monkeypatch):
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+    first = await _turn("Add a demand paragraph.")
+    assert first["draftReview"]["version"] == first["draftDocument"]["version"] == 3
+
+    # A later turn that shows the same version shows the same review.
+    async def _chat_router(prompt="", *_a, **kw):
+        return json.dumps({"action": "chat_reply", "params": {},
+                           "assistant_message": "The notice gives fifteen days.",
+                           "reasoning": "question"})
+
+    monkeypatch.setattr(gemini_client, "generate", _chat_router)
+    later = await _turn("How many days does the notice give?")
+    assert later["draftDocument"]["version"] == 3 and not later["isDraft"]
+    assert later["draftReview"] == first["draftReview"]
+    # And a review for another version is never attached.
+    agent.session["last_draft_review"] = dict(first["draftReview"], version=99)
+    again = await _turn("How many days does the notice give?")
+    assert again.get("draftReview") is None
+
+
+async def test_translate_and_finalize_clear_review(model, monkeypatch):
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+    first = await _turn("Add a demand paragraph.")
+    assert agent.session.get("last_draft_review")
+
+    finalized = await _turn("finalize the draft")
+    assert finalized["draftDocument"]["version"] == first["draftDocument"]["version"] + 1
+    assert finalized["draftReview"] is None
+    assert "last_draft_review" not in agent.session
+
+    await _turn("Add a demand paragraph.")  # a new review for the next version
+    assert agent.session.get("last_draft_review")
+
+    async def _translate_router(prompt="", *_a, **kw):
+        if kw.get("task") == "draft_review":
+            return _ai_json([])
+        return json.dumps({"action": "translate_draft", "params": {"target_language": "Hindi"},
+                           "assistant_message": "", "reasoning": "translate"})
+
+    monkeypatch.setattr(gemini_client, "generate", _translate_router)
+    translated = await _turn("Translate the draft into Hindi.")
+    assert translated["isDraft"] and translated["draftDocument"].get("language") == "Hindi"
+    assert translated["draftReview"] is None
+    assert "last_draft_review" not in agent.session
+
+
+async def test_review_lives_in_drafting_session(model, monkeypatch):
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+    await _turn("Add a demand paragraph.")
+    saved = agent.saved[-1]
+    assert saved["kind"] == "drafting_session"
+    assert saved["state"]["last_draft_review"]["version"] == 3
+
+
+async def test_single_summary_log_line(model, monkeypatch):
+    _Agent(monkeypatch)
+    model.review_response = _ai_json([_ai_item(1, category="missing_fact",
+                                               evidence="Delivery challan DC-17 was signed")])
+    records = []
+    sink = logger.add(lambda m: records.append(m.record), level="DEBUG")
+    try:
+        await _render(_state())
+    finally:
+        logger.remove(sink)
+    review_lines = [r["message"] for r in records
+                    if r["message"].startswith("draft_review suggestions=")]
+    assert len(review_lines) == 1
+    assert "status=complete" in review_lines[0] and "ai_status=ok" in review_lines[0]
+    ours = [r["message"] for r in records if r["name"] == "app.langgraph.draft_review"]
+    for secret in ("Imaginary Traders", "DC-17", "Fictional gap", "Noticee Name",
+                   "fictional point", "Revise the draft"):
+        assert all(secret not in line for line in ours)
+
+
+# ---------------------------------------------------------------- the handler
+
+
+@pytest.fixture
+def handler(model, monkeypatch):
+    from app.socket.events import event_handler as H
+
+    emits = []
+
+    class _FakeSocket:
+        # Must return True: SocketClient.emit reports DELIVERY.
+        async def emit(self, event, payload):
+            emits.append((event, payload))
+            return True
+
+        async def emit_ai_response(self, payload):
+            emits.append(("ai_response", payload))
+            return True
+
+    async def _no_chips(**_kw):
+        return []
+
+    async def _no_role(**_kw):
+        return None
+
+    previous = H.__dict__.get("_fenced_socket_client")
+    H._socket_client = _FakeSocket()
+    monkeypatch.setattr(H, "_generate_drafting_chips", _no_chips)
+    monkeypatch.setattr(H, "_restore_workspace_role", _no_role)
+    usage_mod._ledger.clear()
+    yield H, emits
+    H.__dict__["_fenced_socket_client"] = previous
+    H._pending_ai_responses.pop(CHAT, None)
+    usage_mod._ledger.clear()
+
+
+def _payload(content="Add a demand paragraph."):
+    return UserMessageRequestPayload(
+        content=content, chatType="DRAFTING_ASSISTANT", workspaceId=WS, userId=OWNER,
+        chatId=CHAT, timestamp="2026-11-30T10:00:00Z", actionableId="draft_session_fictional")
+
+
+async def _handle(H, emits, *, mutations_allowed=True):
+    await H._handle_drafting_assistant_message(
+        payload=_payload(), workspace_id=WS, user_id=OWNER, chat_id=CHAT,
+        mutations_allowed=mutations_allowed)
+    return [p for e, p in emits if e == "ai_response"][-1]
+
+
+async def test_editor_gets_apply_instruction(handler, model, monkeypatch):
+    H, emits = handler
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+    model.review_response = _ai_json([_ai_item(1)])
+    resp = await _handle(H, emits, mutations_allowed=True)
+    review = resp["draftReview"]
+    assert review["suggestions"]
+    assert all(s.get("applyInstruction") for s in review["suggestions"])
+    AIResponsePayload(**resp)
+
+    # A view collaborator gets the same review without the actions; the
+    # stored review keeps them.
+    agent.session.update(_state())
+    resp = await _handle(H, emits, mutations_allowed=False)
+    assert resp["draftReview"]["suggestions"]
+    assert all("applyInstruction" not in s for s in resp["draftReview"]["suggestions"])
+    assert all(s.get("applyInstruction")
+               for s in agent.session["last_draft_review"]["suggestions"])
+    stored = agent.session["last_draft_review"]
+    assert R.strip_apply_instructions(stored) is not stored
+
+
+async def test_stop_does_not_cancel_chat_review(handler, model, monkeypatch):
+    from app.socket.handlers.run_control import CANCELLABLE_RUN_EVENTS
+
+    assert "user_message_request" not in CANCELLABLE_RUN_EVENTS
+    H, emits = handler
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+
+    async def _stop_arrives():
+        # A stop for the workspace lands while the review is running.
+        H._run_epochs[WS] = H._run_epochs.get(WS, 0) + 1
+
+    model.before_review = _stop_arrives
+    try:
+        resp = await _handle(H, emits)
+    finally:
+        H._run_epochs.pop(WS, None)
+    assert resp["draftReview"]["version"] == resp["draftDocument"]["version"]
+
+
+async def test_review_cost_in_turn_metadata(handler, model, monkeypatch):
+    H, emits = handler
+    agent = _Agent(monkeypatch)
+    agent.session.update(_state())
+    model.review_cost = 0.05
+    token, _scope = begin_usage()
+    try:
+        with logger.contextualize(workspace_id=WS):
+            resp = await _handle(H, emits)
+    finally:
+        reset_usage(token)
+    assert resp["metadata"]["price"] == pytest.approx(0.05)
+    # Reported once: nothing is left for the next emit to report again.
+    left = usage_mod.pending_workspace_usage(WS)
+    assert left is None or usage_mod.llm_price(left)["price"] == 0

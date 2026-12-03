@@ -617,6 +617,85 @@ class AnalysisDocxGenerateRequestPayload(BaseModel):
     timestamp: Optional[str] = None
 
 
+#: Largest draft text a draft_file_build_request may carry (characters). A
+#: long pleading is a few hundred thousand; anything past this is refused as
+#: ``invalid_request`` rather than rendered.
+DRAFT_DOCX_BUILD_MAX_CONTENT_CHARS = 2_000_000
+
+
+class DraftDocxBuildRequestPayload(BaseModel):
+    """
+    Payload for draft_file_build_request (Server -> AI, SIM-216).
+
+    Build a Word file from draft text the backend already holds: "Rebuild Word
+    file" (``purpose: rebuild``), and the first Word file of a draft saved
+    before the AI produced one (``purpose: first_file``). ``content`` is
+    Markdown, or HTML from the in-app editor. ``formatLayout`` is the SIM-217
+    shape (letterhead images as 1-hour signed links), or null. Answered by
+    ``draft_file_build_response``, always. ``title`` and ``content`` are case
+    content: never logged.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str = Field(min_length=1)
+    purpose: Optional[str] = None  # "rebuild" | "first_file"; logged as an enum only
+    workspaceId: str = Field(min_length=1)
+    userId: str = Field(min_length=1)  # the case owner
+    draftId: str = Field(min_length=1)
+    content: str = Field(max_length=DRAFT_DOCX_BUILD_MAX_CONTENT_CHARS)
+    format: Literal["markdown", "html"]
+    formatLayout: Optional[Any] = None
+    # Not in the backend's contract; read when present. Without a title the
+    # standard layout is inferred from the draft's own first heading.
+    title: Optional[str] = None
+    templateId: Optional[str] = None
+    templateVersion: Optional[int] = None
+    templateScope: Optional[str] = None
+    timestamp: Optional[str] = None
+
+    @field_validator("requestId", "workspaceId", "userId", "draftId", mode="before")
+    @classmethod
+    def _strip_ids(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _lower_format(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class DraftDocxBuildResponsePayload(BaseModel):
+    """
+    Payload for draft_file_build_response (AI -> Server, SIM-216).
+
+    ``errorCode`` only when ``status`` is ``error`` (a short code, never text
+    or a URL); ``downloadUrl`` only when it is ``ok`` (a short-lived hand-off
+    link under ``drafts/<workspaceId>/`` the backend copies at once).
+    ``placeholderCount`` and ``metadata`` (the usual cost block, only when a
+    model was called) are additive extras the backend may ignore.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str
+    workspaceId: Optional[str] = None
+    draftId: Optional[str] = None
+    status: Literal["ok", "error"]
+    downloadUrl: Optional[str] = None
+    errorCode: Optional[
+        Literal[
+            "invalid_request",
+            "empty_content",
+            "render_failed",
+            "upload_failed",
+            "timeout",
+        ]
+    ] = None
+    placeholderCount: Optional[int] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
 class ConversationHistoryItem(BaseModel):
     """Schema for conversation history item."""
 
@@ -650,6 +729,54 @@ class ChatAskedBy(BaseModel):
     name: Optional[str] = None
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+
+class LatestDraftVersion(BaseModel):
+    """
+    ``user_message_request.latestVersion`` (SIM-219): the backend's latest
+    stored .docx of the draft being revised.
+
+    ``url`` is a 15-minute signed link, read once and never stored or logged
+    raw. ``openChanges`` is the backend's own open-changes flag (SIM-215); it
+    is read loosely (bool, count or list) because only "any open" matters.
+    ``sha256`` is the file's digest, checked against the downloaded bytes.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: Optional[int] = None
+    url: Optional[str] = None
+    expiresAt: Optional[str] = None
+    openChanges: Optional[Any] = None
+    sha256: Optional[str] = None
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _int_version(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return value if isinstance(value, int) else None
+
+    @field_validator("expiresAt", mode="before")
+    @classmethod
+    def _str_expiry(cls, value: Any) -> Any:
+        return None if value is None else str(value)
+
+    @property
+    def has_open_changes(self) -> bool:
+        """True when the backend says the version has open changes."""
+        value = self.openChanges
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value > 0
+        if isinstance(value, (list, tuple, dict)):
+            return len(value) > 0
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "yes", "1")
+        return False
 
 
 class UserMessageRequestPayload(BaseModel):
@@ -733,12 +860,42 @@ class UserMessageRequestPayload(BaseModel):
         default=None,
         validation_alias=AliasChoices("draftMode", "draft_mode"),
     )
-    # Optional layout hint sent by the frontend (reserved). Parsed and threaded
-    # through to the drafting agent for future layout-aware rendering; not yet
-    # consumed. Shape is frontend-defined — kept opaque here.
+    # The lawyer's chosen court / letterhead format ({id, name, type,
+    # formatting}). Applied to the draft's Word file (SIM-217,
+    # app/processing/draft_format.py). Kept opaque: the formatter reads only
+    # the keys it knows and reports the rest.
     formatLayout: Optional[Any] = Field(
         default=None,
         validation_alias=AliasChoices("formatLayout", "format_layout"),
+    )
+    # SIM-219: revise the backend's latest stored version, not the AI's own
+    # copy. `draftId` is echoed in draftDocument.draftId. The backend sends
+    # `latestVersion` {version, url, expiresAt, openChanges, sha256}: `url` is
+    # a 15-minute link to that version's .docx, read once and never stored.
+    # `baseDocumentUrl` / `baseVersion` are the earlier proposed names, still
+    # read when `latestVersion` is absent. Without either a turn behaves as
+    # before.
+    draftId: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("draftId", "draft_id"),
+    )
+    latestVersion: Optional[LatestDraftVersion] = Field(
+        default=None,
+        validation_alias=AliasChoices("latestVersion", "latest_version"),
+    )
+    baseVersion: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("baseVersion", "base_version"),
+    )
+    baseDocumentUrl: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("baseDocumentUrl", "base_document_url"),
+    )
+    # Backend draft-origin record; only `draftOrigin.formatLayout` is read, as
+    # a fallback when the top-level `formatLayout` is absent. Opaque.
+    draftOrigin: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("draftOrigin", "draft_origin"),
     )
 
 
@@ -1046,6 +1203,33 @@ class DraftDocumentPayload(BaseModel):
     # Public HTTPS URL to the generated .docx blob uploaded to GCS.
     # Absent when DOCX generation or upload failed — markdown still ships.
     downloadUrl: Optional[str] = None
+    # SIM-202 (additive). "ready" when downloadUrl carries the AI-built Word
+    # file (serve it as-is), "failed" when no file could be produced.
+    docxStatus: Optional[Literal["ready", "failed"]] = None
+    # Distinct <Label> fill-ins still left in the draft for the lawyer.
+    placeholderCount: Optional[int] = None
+    # SIM-219 (additive). Echo of the request's draftId, and the backend
+    # version this draft was built from (absent for a first draft).
+    draftId: Optional[str] = None
+    baseVersion: Optional[int] = None
+    # SIM-220 (additive). True when downloadUrl is the lawyer's own file with
+    # the AI's edits as Word tracked changes; absent for a clean file.
+    trackedChanges: Optional[bool] = None
+
+
+class DraftRefusal(BaseModel):
+    """SIM-219: sent instead of ``draftDocument`` when the AI would not revise
+    the backend's latest version. No model was called for the turn.
+
+    ``open_changes``: the file has tracked changes or comments (counts given).
+    ``base_unreadable``: the link failed, expired, or is not a valid .docx.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    code: Literal["open_changes", "base_unreadable"]
+    trackedChanges: Optional[int] = None
+    comments: Optional[int] = None
 
 
 class Citation(BaseModel):
@@ -1127,6 +1311,8 @@ class AIResponsePayload(BaseModel):
     ] = None
     openQuestions: Optional[List[DraftOpenQuestion]] = None
     draftDocument: Optional[DraftDocumentPayload] = None
+    # SIM-219: present instead of draftDocument when a revision was refused.
+    draftRefusal: Optional[DraftRefusal] = None
 
     class Config:
         populate_by_name = True

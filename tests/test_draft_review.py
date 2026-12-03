@@ -236,6 +236,28 @@ def test_missing_required_field_merged():
     assert "<Noticee Name>" in items["placeholder"]["detail"]
 
 
+def test_profile_filled_keys_suppress_missing_field():
+    """SIM-237 AC-22: an advocate field the profile fill covered is not a gap."""
+    md = "# NOTICE\n\nSigned by the fictional advocate. Dues of <Outstanding Amount>.\n"
+    variables = [
+        {"id": "advocate_name", "label": "Advocate Name", "question": "Who signs?",
+         "required": True},
+        {"id": "outstanding_amount", "label": "Outstanding Amount",
+         "question": "What amount is unpaid?", "required": True},
+    ]
+    base = _by_category(R.deterministic_findings(
+        md, interactive_variables=variables, gathered_facts={},
+        is_filled=drafting_agent._is_filled_value))
+    assert "Who signs?" in base["missing_field"]["applyInstruction"]
+    items = _by_category(R.deterministic_findings(
+        md, interactive_variables=variables, gathered_facts={},
+        is_filled=drafting_agent._is_filled_value,
+        profile_filled_keys={"advocate_name", "Advocate Name"}))
+    mf = items["missing_field"]
+    assert "Who signs?" not in mf["applyInstruction"]
+    assert "What amount is unpaid?" in mf["applyInstruction"]
+
+
 def test_optional_field_not_flagged():
     variables = [
         {"id": "reference_no", "label": "Reference No", "question": "Any reference?",

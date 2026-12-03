@@ -42,6 +42,19 @@ SIM-234 (the review as Word comments in the delivered file; flag pinned per grou
  18. comments_stop       — a stop does not cancel the turn; file and reply go out
  19. comments_view       — a view collaborator: same file, no applyInstruction
 
+SIM-237 (advocates on record filled from the firm's directory):
+ 20. advocate_fill       — advocatesOnRecord fills the slots; no value reaches a
+                           model prompt; no token in the reply
+ 21. advocate_ask        — a pick answers the one question; ai_response carries
+                           advocatesOnRecordSelected
+ 22. advocate_view       — a view collaborator's pick is not sent or saved
+ 23. advocate_disconnect — the buffered reply keeps advocatesOnRecordSelected
+ 24. advocate_stop       — a stop does not cancel the drafting turn
+ 25. advocate_purge      — after the purge sweep no advocate value is held; the
+                           session keeps ids and a flag only
+ 25a. advocate_shared    — owner and an edit collaborator, each with their own
+                           junior: same advocates on record, junior slots differ
+
 USAGE
     python tests/offline/verify_draft_revise_from_base.py
     python tests/offline/verify_draft_revise_from_base.py --list
@@ -627,6 +640,261 @@ async def check_comments_view():
     check("payload validates", _validates(resp))
 
 
+# ---------------------------------------------------------------- SIM-237
+
+# Fictional advocates; every value is invented.
+ADV_LIST = [
+    {"advocateId": "adv_fictional_1", "name": "Nirmala Testwala",
+     "enrolmentNumber": "D/1111/2001", "barCouncilState": "Delhi",
+     "designation": "Senior Advocate", "mobile": "+91 90000 11111",
+     "email": "nirmala@example.invalid"},
+    {"advocateId": "adv_fictional_2", "name": "Rohan Imaginary",
+     "enrolmentNumber": "D/2222/2010", "designation": "Advocate"},
+]
+ADV_DIRECTORY = [
+    {"advocateId": "dir_fictional_1", "name": "Leela Directoria", "designation": "Advocate"},
+    {"advocateId": "dir_fictional_2", "name": "Vikram Listwala", "designation": "Advocate"},
+]
+ADV_VALUES = ["Nirmala Testwala", "D/1111/2001", "nirmala@example.invalid", "9000011111",
+              "Rohan Imaginary", "D/2222/2010", "Leela Directoria", "Vikram Listwala"]
+ADV_PROMPTS = []
+ADV_RENDER_MD = "# LEGAL NOTICE\n\n## Demand\n\nPay in fifteen days.\n\n<Advocate Name>\n\n<Advocate Name 2>\n"
+
+
+def _adv_leaks(text):
+    digits = "".join(ch for ch in (text or "") if ch.isdigit())
+    return [v for v in ADV_VALUES if v in (text or "") or (v.isdigit() and v in digits)]
+
+
+def _install_advocates(*, gathering=False, render_gate=None):
+    """_install, plus a render that returns advocate slots and a record of
+    every prompt. ``gathering`` puts the session at the open advocate question."""
+    from app.processing import advocate_fill as adv
+
+    _install(_docx())
+    ADV_PROMPTS.clear()
+    generate = _gc.gemini_client.generate
+
+    async def _router(prompt="", *a, **kw):
+        ADV_PROMPTS.append(prompt)
+        return await generate(prompt, *a, **kw)
+
+    async def _render(prompt="", *_a, **_kw):
+        MODEL_CALLS.append("render")
+        ADV_PROMPTS.append(prompt)
+        if render_gate is not None:
+            await render_gate()
+        return ADV_RENDER_MD
+
+    _gc.gemini_client.generate = _router
+    _gc.gemini_client.generate_longform = _render
+    if gathering:
+        directory = adv.context_from_request({"advocateDirectory": ADV_DIRECTORY}).directory
+        SESSION.update({
+            "draft_status": "gathering_info", "current_draft_version": 0,
+            "last_draft_markdown": "", "last_draft_document": None, "gathered_facts": {},
+            "open_questions": [
+                adv.advocate_question(directory),
+                {"id": "client_name", "label": "Client Name: Who is the client?",
+                 "classification": "Critical"},
+            ],
+            "advocates_question_asked": True,
+        })
+
+
+async def _run_as(payload_body, viewer=None):
+    """The real on_user_message_request; ``viewer`` adds a cached view roster."""
+    hydrate = H.__dict__.get("_hydrate_workspace_caches")
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    H._hydrate_workspace_caches = _no_hydrate
+    if viewer:
+        P._participants[WS] = {viewer: {"userId": viewer, "name": "", "permission": "view"}}
+        payload_body = dict(payload_body, askedBy={"userId": viewer, "name": ""})
+    try:
+        await H.on_user_message_request(payload_body)
+    finally:
+        P.clear_participants(WS)
+        if hydrate is None:
+            H.__dict__.pop("_hydrate_workspace_caches", None)
+        else:
+            H._hydrate_workspace_caches = hydrate
+    out = [p for e, p in EMITS if e == "ai_response"]
+    return out[-1] if out else {}
+
+
+def _adv_body(content, chat_id, **extra):
+    body = {"content": content, "chatType": "DRAFTING_ASSISTANT", "workspaceId": WS,
+            "userId": OWNER, "chatId": chat_id, "timestamp": "2026-12-03T10:00:00Z",
+            "actionableId": "draft_session_fictional"}
+    body.update(extra)
+    return body
+
+
+async def check_advocate_fill():
+    print("\n[20] SIM-237 advocates on record filled in the draft")
+    _install_advocates()
+    resp = await _run_as(_adv_body("Add a demand paragraph.", "chat_fictional_sim237_fill",
+                                   advocatesOnRecord=ADV_LIST))
+    content = (resp.get("draftDocument") or {}).get("content") or ""
+    check("first and second advocate filled",
+          "Nirmala Testwala" in content and "Rohan Imaginary" in content)
+    check("no token left in the reply", "{{" not in content and "{{" not in resp.get("content", ""))
+    check("no advocate value in any model prompt",
+          not any(_adv_leaks(p) for p in ADV_PROMPTS), str([_adv_leaks(p) for p in ADV_PROMPTS]))
+    check("no advocatesOnRecordSelected without a pick", "advocatesOnRecordSelected" not in resp)
+    check("payload validates", _validates(resp))
+
+
+async def check_advocate_ask():
+    print("\n[21] SIM-237 the pick from the directory")
+    _install_advocates(gathering=True)
+    resp = await _run_as(_adv_body("2", "chat_fictional_sim237_ask",
+                                   advocateDirectory=ADV_DIRECTORY))
+    check("advocatesOnRecordSelected carries the picked id",
+          resp.get("advocatesOnRecordSelected") == ["dir_fictional_2"],
+          str(resp.get("advocatesOnRecordSelected")))
+    check("the pick is kept for the session",
+          SESSION.get("advocates_on_record_selection") == ["dir_fictional_2"])
+    check("the question is closed",
+          all(q.get("id") != "advocates_on_record" for q in resp.get("openQuestions") or []))
+    check("no directory name in any model prompt", not any(_adv_leaks(p) for p in ADV_PROMPTS))
+    check("payload validates", _validates(resp))
+
+
+async def check_advocate_view():
+    print("\n[22] SIM-237 a view collaborator picks")
+    from app.processing import advocate_fill as adv
+
+    _install_advocates(gathering=True)
+    resp = await _run_as(_adv_body("2", "chat_fictional_sim237_view",
+                                   advocateDirectory=ADV_DIRECTORY),
+                         viewer="user_fictional_viewer")
+    check("no advocatesOnRecordSelected for a viewer", "advocatesOnRecordSelected" not in resp)
+    check("the reply says the pick was not saved",
+          adv.ADVOCATE_VIEW_ONLY_NOTICE in (resp.get("content") or ""))
+    check("the pick is not kept for the session",
+          "advocates_on_record_selection" not in SESSION)
+    check("payload validates", _validates(resp))
+
+
+async def check_advocate_disconnect():
+    print("\n[23] SIM-237 undelivered reply keeps the pick")
+    _install_advocates(gathering=True)
+
+    class _DroppingSocket(_FakeSocket):
+        async def emit_ai_response(self, payload):
+            EMITS.append(("ai_response", payload))
+            return False
+
+    H._socket_client = _DroppingSocket()
+    try:
+        await _run_as(_adv_body("1", "chat_fictional_sim237_drop",
+                                advocateDirectory=ADV_DIRECTORY))
+    finally:
+        H._socket_client = _FakeSocket()
+    pending = H._pending_ai_responses.pop("chat_fictional_sim237_drop", None) or {}
+    check("payload buffered for the reconnect", bool(pending))
+    check("buffered payload carries advocatesOnRecordSelected",
+          pending.get("advocatesOnRecordSelected") == ["dir_fictional_1"])
+
+
+async def check_advocate_stop():
+    print("\n[24] SIM-237 a stop does not cancel the drafting turn")
+
+    async def _stop_arrives():
+        H._run_epochs[WS] = H._run_epochs.get(WS, 0) + 1
+
+    _install_advocates(render_gate=_stop_arrives)
+    try:
+        resp = await _run_as(_adv_body("Add a demand paragraph.", "chat_fictional_sim237_stop",
+                                       advocatesOnRecord=ADV_LIST))
+    finally:
+        H._run_epochs.pop(WS, None)
+    content = (resp.get("draftDocument") or {}).get("content") or ""
+    check("reply sent with the filled draft", "Nirmala Testwala" in content)
+
+
+async def check_advocate_purge():
+    print("\n[25] SIM-237 nothing to purge: no advocate value outside the session")
+    from app.langgraph import drafting_agent as da_module
+
+    _install_advocates()
+    await _run_as(_adv_body("Add a demand paragraph.", "chat_fictional_sim237_purge",
+                            advocatesOnRecord=ADV_LIST, advocateDirectory=ADV_DIRECTORY))
+    check("turn context cleared", da_module._TURN_ADVOCATES.get() is None)
+    # The delivered reply (which holds the filled draft) sits in the chat
+    # caches like any draft text; the workspace purge's sweep must reach it.
+    H._clear_workspace_memory(WS)
+    held = repr({k: v for k, v in vars(H).items() if k != "_socket_client"})
+    check("no advocate value in the handler's caches after the purge sweep",
+          not _adv_leaks(held), str(_adv_leaks(held)))
+    stored = {k: v for k, v in SESSION.items() if "advocate" in k.lower()}
+    check("the session keeps ids and a flag only",
+          not _adv_leaks(repr(stored)) and set(stored) <= {
+              "advocates_on_record_selection", "advocates_question_asked"})
+
+
+# AC-32: two fictional juniors, one per user on the shared case.
+ADV_JUNIOR_OWNER = {"name": "Arjun Juniorly", "enrolmentNumber": "D/4444/2022",
+                    "designation": "Advocate"}
+ADV_JUNIOR_EDITOR = {"name": "Meera Assistwala", "enrolmentNumber": "D/8888/2023",
+                     "designation": "Advocate"}
+ADV_SHARED_MD = ("# LEGAL NOTICE\n\n## Demand\n\nPay in fifteen days.\n\n<Advocate Name>\n\n"
+                 "<Advocate Name 2>\n\nThrough <Through>\n")
+
+
+async def check_advocate_shared():
+    print("\n[25a] SIM-237 owner and edit collaborator draft on a shared case")
+    editor = "user_fictional_editor"
+    drafts = {}
+    for who, junior in ((OWNER, ADV_JUNIOR_OWNER), (editor, ADV_JUNIOR_EDITOR)):
+        _install_advocates()
+
+        async def _render(prompt="", *_a, **_kw):
+            MODEL_CALLS.append("render")
+            ADV_PROMPTS.append(prompt)
+            return ADV_SHARED_MD
+
+        _gc.gemini_client.generate_longform = _render
+        body = _adv_body("Add a demand paragraph.", "chat_fictional_sim237_shared",
+                         advocatesOnRecord=ADV_LIST, assistingAdvocate=junior)
+        hydrate = H.__dict__.get("_hydrate_workspace_caches")
+
+        async def _no_hydrate(*_a, **_kw):
+            return None
+
+        H._hydrate_workspace_caches = _no_hydrate
+        P._participants[WS] = {editor: {"userId": editor, "name": "", "permission": "edit"}}
+        if who != OWNER:
+            body["askedBy"] = {"userId": editor, "name": ""}
+        try:
+            await H.on_user_message_request(body)
+        finally:
+            P.clear_participants(WS)
+            if hydrate is None:
+                H.__dict__.pop("_hydrate_workspace_caches", None)
+            else:
+                H._hydrate_workspace_caches = hydrate
+        out = [p for e, p in EMITS if e == "ai_response"]
+        resp = out[-1] if out else {}
+        drafts[who] = (resp.get("draftDocument") or {}).get("content") or ""
+        check(f"{'owner' if who == OWNER else 'editor'}: payload validates", _validates(resp))
+    owner_md, editor_md = drafts[OWNER], drafts[editor]
+    check("both drafts carry the same advocates on record",
+          all("Nirmala Testwala" in d and "Rohan Imaginary" in d for d in (owner_md, editor_md)))
+    check("each junior slot holds that user's own junior",
+          "Through Arjun Juniorly" in owner_md and "Through Meera Assistwala" in editor_md
+          and "Meera Assistwala" not in owner_md and "Arjun Juniorly" not in editor_md)
+    check("only the junior slots differ",
+          bool(owner_md) and owner_md.replace("Arjun Juniorly", "J")
+          == editor_md.replace("Meera Assistwala", "J"))
+    check("no junior value in any model prompt",
+          not any(j in p for p in ADV_PROMPTS for j in ("Arjun Juniorly", "Meera Assistwala")))
+
+
 CHECKS = [
     ("schema", check_schema),
     ("revised", check_revised),
@@ -645,6 +913,13 @@ CHECKS = [
     ("comments_disconnect", check_comments_disconnect),
     ("comments_stop", check_comments_stop),
     ("comments_view", check_comments_view),
+    ("advocate_fill", check_advocate_fill),
+    ("advocate_ask", check_advocate_ask),
+    ("advocate_view", check_advocate_view),
+    ("advocate_disconnect", check_advocate_disconnect),
+    ("advocate_stop", check_advocate_stop),
+    ("advocate_purge", check_advocate_purge),
+    ("advocate_shared", check_advocate_shared),
 ]
 
 
@@ -656,6 +931,8 @@ async def main():
     settings.draft_review_timeout_seconds = 5.0
     # SIM-234: off unless a comments group turns it on (default false).
     settings.draft_review_docx_comments_enabled = False
+    # SIM-237: on (its default), so the advocate groups run whatever .env says.
+    settings.advocate_profile_fill_enabled = True
     for _, fn in CHECKS:
         if asyncio.iscoroutinefunction(fn):
             await fn()

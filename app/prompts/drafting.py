@@ -2055,6 +2055,28 @@ def _build_style_block(
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+# SIM-237: advocate slots are filled in code from the case's advocates on
+# record. The render only has to name the slot with one of these labels.
+ADVOCATE_SLOT_LABELS_INSTRUCTION = """ADVOCATE SLOTS (filled automatically after you write the draft):
+  - When the draft needs an advocate's details and they are not given above,
+    write them as these exact placeholders: <Advocate Name>, <Enrolment No.>,
+    <Bar Council>, <Advocate Designation>, <Advocate Mobile>,
+    <Advocate Email>, <Chamber Address>.
+  - A full advocate signature block that the draft needs is the single line
+    <Advocate Details>, on its own line.
+  - Number further advocates on record: <Advocate Name 2>, <Enrolment No. 2>.
+    Use <Senior Advocate> and <Advocate-on-Record> for those designations,
+    and <Through> for a junior advocate's "through" line.
+  - Never use these labels for a party's, client's or the other side's
+    details, and never invent an advocate's details."""
+
+# SIM-237: added to a prompt only when the text in it carries a token.
+PROFILE_TOKEN_INSTRUCTION = (
+    "Tokens like {{onrecord1.name}} stand for advocates' details. Copy them "
+    "exactly. Never expand, translate or remove them."
+)
+
+
 def build_draft_render_prompt(
     role: str,
     case_summary: str,
@@ -2073,6 +2095,7 @@ def build_draft_render_prompt(
     structure_style: Optional[str] = None,
     guardrail_level: Optional[str] = None,
     template_document_type: Optional[str] = None,
+    advocate_slot_labels: bool = False,
 ) -> str:
     """Build the user prompt for final draft rendering.
 
@@ -2085,6 +2108,10 @@ def build_draft_render_prompt(
     `template_document_type` is the template's classified document type; with
     the draft title it decides the document CLASS (see `infer_document_class`),
     which gates the correspondence citation discipline below.
+
+    `advocate_slot_labels` (SIM-237) adds ADVOCATE_SLOT_LABELS_INSTRUCTION:
+    the fixed labels for advocate slots, filled afterwards in code. Labels
+    only; no advocate's details are ever in this prompt.
     """
     role_upper = (role or DEFAULT_WORKSPACE_ROLE).strip().upper()
     document_class = infer_document_class(draft_title, template_document_type)
@@ -2412,6 +2439,10 @@ genuinely missing.
         else ""
     )
 
+    advocate_block = (
+        "\n" + ADVOCATE_SLOT_LABELS_INSTRUCTION + "\n" if advocate_slot_labels else ""
+    )
+
     return f"""WORKSPACE ROLE: {role_upper}
 MODE: {mode}
 
@@ -2473,7 +2504,7 @@ FORMAT CONTRACT (the draft is converted to a Word file exactly as written):
     and the execution page with its own ## heading.
   - Signature and witness blocks: one item per line, ending each line with
     two spaces so the line breaks are kept.
-"""
+{advocate_block}"""
 
 
 # ---------------------------------------------------------------------------

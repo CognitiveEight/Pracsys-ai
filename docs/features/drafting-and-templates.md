@@ -49,7 +49,10 @@ that asks questions, then shows the draft with a download link and, under it,
 a readiness score and a short list of what is still needed (SIM-230; with
 SIM-234 on, the same list is in the Word file as editor comments and the chat
 shows a one-line pointer to the editor instead), each
-with a one-click apply that produces the next version. See the lawyer
+with a one-click apply that produces the next version. The advocates on
+record (name, enrolment number, chamber address and so on) are filled in
+from the firm's advocate directory; when the case has no list yet, the chat
+asks once which advocates should appear (SIM-237). See the lawyer
 app page in `other_side`.
 
 ## How it works
@@ -308,6 +311,64 @@ a clean download built with the contract's "Removing AI review comments";
 `draftReview.inDocument` passed through its review sanitiser. Frontend: the
 one-line note and the clean-download action.
 
+### Advocates on record from the firm's directory (SIM-237)
+
+Behind `ADVOCATE_PROFILE_FILL_ENABLED` (default **true**; nothing changes
+until the backend sends the fields), each drafting message may carry the
+case's ordered `advocatesOnRecord`, the owner's chamber `advocateDirectory`
+(only when there is no list) and the sender's own `assistingAdvocate`
+(`app/processing/advocate_fill.py`, pure):
+
+- **Fill in code, by a label table.** `<Advocate Name>`, `<Enrolment No.>`,
+  `<Bar Council>`, `<Advocate Mobile>`, `<Advocate Email>`, `<Chamber
+  Address>`, `<Advocate Designation>`; a number picks the entry
+  (`<Advocate Name 2>`, `<Co-counsel Name>` = entry 2); `<Senior Advocate>`
+  and `<Advocate-on-Record>` pick by designation; `<Through>`, `<Assisted
+  by>`, `<Junior Counsel Name>` take `assistingAdvocate`; `<Advocate
+  Details>` on its own line becomes the whole block. Also `[..]`, `{{..}}`
+  and labelled blanks (`Enrolment No.: ____`). Labels for the parties'
+  advocates, clients, signatories, notaries, firms and witnesses are never
+  filled, nor are bare `Name`/`Email`/`Mobile`. A slot with no matching
+  entry or value stays a placeholder, so the review still lists it. No
+  fallback to the person asking.
+- **Where it runs.** After the render and before the previous version's
+  values are restored, again after the totals check, on a translated draft,
+  and on the Word file's own placeholders (headers and footers included)
+  before SIM-234's comment step. Never on a tracked revision (the Markdown is
+  already filled, so the name arrives as an AI tracked insertion) and never
+  over text the lawyer typed. Earlier versions are not refreshed.
+- **Ask once.** With no list and a non-empty directory, a template kickoff
+  that needs an advocate, or any blank/suggested kickoff, adds one Critical
+  open question, `id: "advocates_on_record"`, listing the numbered names,
+  once per drafting session. The answer ("1 and 3", a full name or a unique
+  surname, or "skip") is read in code; a reply that is only a pick never
+  reaches the answer mapper. The pick goes back as
+  `ai_response.advocatesOnRecordSelected` (not for a `view` collaborator,
+  whose pick fills only that turn's draft); the backend saves it only if the
+  case still has no list. A skip or an unclear answer closes the question
+  with a notice and leaves the slots as placeholders.
+- **The review** (SIM-230) gets `profile_filled_keys`, so a template
+  variable the fill covered is not a "missing field".
+- **No value reaches a model.** Every prompt carrying draft or chat text
+  (router, render, re-translation, translate turn, review, answer mapper,
+  chips, the export-route prompts) has the values replaced by tokens such as
+  `{{onrecord1.name}}` / `{{dir2.email}}` / `{{junior.name}}`, with an
+  instruction to copy them exactly; code restores them. Designation and Bar
+  Council state are not masked (generic words).
+- **Storage and logs.** The values live in the turn only (`_TURN_ADVOCATES`,
+  a `ContextVar`). The drafting session keeps the picked directory ids
+  (`advocates_on_record_selection`) and one flag
+  (`advocates_question_asked`). One `advocate_fill enabled= on_record=
+  directory= assisting= asked= selected= filled= tokens_restored=
+  docx_filled= excluded= unmatched_advocate= masked= ms=` line per delivered
+  draft or asked question; counts only.
+
+Backend (linked ticket): a chamber entity, an encrypted advocate directory,
+the workspace `advocatesOnRecord` list, the three fields on `sendMessage`,
+saving `advocatesOnRecordSelected` only when the case has no list. Frontend:
+a directory screen, "Link to my account", and an "Advocates on record"
+picker in case settings.
+
 ## Rules and limits
 
 - The backend owns the template library. This service only caches it.
@@ -339,6 +400,9 @@ one-line note and the clean-download action.
 | Draft review times out, fails or is blocked (SIM-230) | The free-check suggestions only | `draftReview.status: partial`; the draft is delivered as usual |
 | Review comments cannot be written into the file (SIM-234) | The file without comments, and the review card in chat | Original bytes uploaded; `inDocument` absent; `draft_review_comments outcome=verify_failed\|error` |
 | Lawyer replies in an AI comment thread, then asks for a revision (SIM-234) | "…tracked changes or comments that are still open…" | `draftRefusal: open_changes` counting the lawyer's comments; AI comments never count |
+| Case has no advocate list and no directory is sent (SIM-237) | Advocate slots stay placeholders, listed by the review | No question; `advocate_fill on_record=0 directory=0` |
+| Lawyer skips the advocate question, or names no one clearly (SIM-237) | A note that the advocate details are left blank | Question closed for the session; slots stay placeholders |
+| Word-file advocate pass fails (SIM-237) | The file with the template's advocate placeholders | Bytes kept; `advocate_fill docx pass failed route= error=` |
 | Suggestion generation fails | Empty Drafting Assistant panel | Returns an empty list; never blocks case creation |
 | Blueprint profiling fails | No approval screen for that template | Per-template failure is logged and skipped |
 
@@ -412,6 +476,10 @@ Outbound:
 - The draft review sends the draft and the case brief to the model
   unredacted, as the render does (tech lead decision, SIM-230); only counts
   are logged.
+- Advocates' details (SIM-237) are personal data. They appear in drafts but
+  never in a model prompt (tokens), a log line or the stored session (ids
+  only). A `draft_file_build_request` rebuild works from the stored draft,
+  which may hold filled values, without masking (accepted residual).
 
 ### Tests that guard it
 
@@ -431,6 +499,12 @@ Outbound:
   anchoring, placeholders, the 500 limit, package parts, the self-check, the
   open-changes rule, the strip and its reference fixtures, `inDocument`, the
   single upload after the review, cancel, stop, disconnect and view.
+- `tests/test_advocate_fill.py`, `test_profile_filled_keys_suppress_missing_field`
+  in `tests/test_draft_review.py`, and the `advocate_*` groups of
+  `tests/offline/verify_draft_revise_from_base.py` cover SIM-237: the label
+  table and exclusions, numbering, the block, validation, masking at every
+  prompt site, the question and its answer, the Word-file pass, flag-off
+  identity, logs, view, disconnect, stop and the purge sweep.
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.
@@ -462,3 +536,4 @@ Outbound:
 | 2026-11-17 | The lawyer's chosen court/letterhead format is applied to the draft's Word file | SIM-217 |
 | 2026-11-30 | Review suggestions and a readiness score after every draft (`ai_response.draftReview`) | SIM-230 |
 | 2026-12-03 | Review suggestions as Word comments in the delivered file (flag, default off); `draftReview.inDocument`; AI comments exempt from open changes and stripped on rewrite | SIM-234 |
+| 2026-12-03 | Advocates on record filled from the firm's directory; one "which advocates" question; `advocatesOnRecordSelected`; values masked from every prompt | SIM-237 |

@@ -436,6 +436,11 @@ class Settings(BaseSettings):
     # after the review. Keep false until the backend's open-changes scanner
     # exempts AI comments in that environment, or every revision is refused.
     draft_review_docx_comments_enabled: bool = False
+    # SIM-237: fill advocate placeholders from the case's advocates on record
+    # (user_message_request.advocatesOnRecord / advocateDirectory /
+    # assistingAdvocate), ask once when the case has no list, and mask the
+    # values in every later prompt. Off: every helper is the identity.
+    advocate_profile_fill_enabled: bool = True
     chirp_region: str = "us"  # Speech-to-Text V2 regional endpoint (us / eu / asia)
     audio_languages: str = (
         "en-IN,hi-IN"  # Comma-separated language codes (Chirp 3 diarization-supported)

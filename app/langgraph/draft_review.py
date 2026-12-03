@@ -29,7 +29,7 @@ import asyncio
 import json
 import re
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from loguru import logger
 
@@ -37,6 +37,7 @@ from app.ai.gemini_client import gemini_client
 from app.ai.usage import meter_usage
 from app.core.roles import DEFAULT_WORKSPACE_ROLE
 from app.llm.errors import is_generation_error
+from app.processing.advocate_fill import PROFILE_TOKEN_RE
 from app.processing.draft_layouts import (
     LAYOUT_AFFIDAVIT,
     LAYOUT_AGREEMENT,
@@ -53,6 +54,7 @@ from app.processing.draft_markdown import (
 from app.prompts.drafting import (
     DOC_CLASS_CORRESPONDENCE,
     DRAFT_REVIEW_INSTRUCTION,
+    PROFILE_TOKEN_INSTRUCTION,
     build_draft_review_prompt,
 )
 from app.utils.redact import chars
@@ -251,9 +253,15 @@ def _missing_variables(
     interactive_variables: Optional[List[Any]],
     gathered_facts: Optional[Dict[str, Any]],
     filled: Callable[[Any], bool],
+    profile_filled_keys: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Required template variables with no gathered value."""
+    """Required template variables with no gathered value.
+
+    SIM-237: ``profile_filled_keys`` are the ids/labels of variables the
+    advocates on record filled in the draft; they are not missing.
+    """
     filled_keys = {_norm_key(k) for k, v in (gathered_facts or {}).items() if filled(v)}
+    filled_keys.update(_norm_key(k) for k in (profile_filled_keys or ()) if _norm_key(k))
     missing: List[Dict[str, Any]] = []
     for var in interactive_variables or []:
         if not isinstance(var, dict) or not var.get("required", True):
@@ -282,6 +290,7 @@ def check_anchors(
     gathered_facts: Optional[Dict[str, Any]] = None,
     is_filled: Optional[Callable[[Any], bool]] = None,
     unsupported_citations: Optional[List[str]] = None,
+    profile_filled_keys: Optional[Set[str]] = None,
 ) -> Dict[str, str]:
     """SIM-234: the internal anchor text of each free-check item, by category.
 
@@ -301,7 +310,8 @@ def check_anchors(
         out["citation"] = str(unsupported_citations[0])
     if "missing_field" in present:
         filled = is_filled or (lambda v: bool(str(v or "").strip()))
-        keys = _variable_keys(_missing_variables(interactive_variables, gathered_facts, filled))
+        keys = _variable_keys(_missing_variables(
+            interactive_variables, gathered_facts, filled, profile_filled_keys))
         for m in PLACEHOLDER_RE.finditer(markdown):
             if is_placeholder(m.group(1)) and _norm_key(m.group(1)) in keys:
                 out["missing_field"] = m.group(0)
@@ -322,6 +332,7 @@ def deterministic_findings(
     unsupported_citations: Optional[List[str]] = None,
     citation_budget: int = 3,
     draft_language: Optional[str] = None,
+    profile_filled_keys: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """The free-check suggestions for a draft: at most one per check kind.
 
@@ -356,7 +367,8 @@ def deterministic_findings(
     # -- required template fields with no value (English only: the questions
     #    are the template's English wording)
     missing_vars = (
-        _missing_variables(interactive_variables, gathered_facts, filled) if english else []
+        _missing_variables(interactive_variables, gathered_facts, filled, profile_filled_keys)
+        if english else []
     )
     # A variable whose label is also an unfilled placeholder is reported once,
     # under missing_field.
@@ -627,18 +639,25 @@ async def ai_review(
     draft_language: Optional[str],
     timeout_seconds: float,
     enabled: bool = True,
+    mask: Optional[Callable[[str], str]] = None,
+    unmask: Optional[Callable[[str], str]] = None,
 ) -> Tuple[List[Dict[str, Any]], str, int]:
     """Run the AI layer: ``(items, ai_status, dropped)``.
 
     Never raises except ``asyncio.CancelledError`` (the turn being cancelled,
     which is not the timeout).
+
+    SIM-237: ``mask`` replaces the advocates' values in the draft with tokens
+    before the prompt is built (with an instruction to copy tokens as they
+    are); ``unmask`` restores them in every kept item's text and anchor.
     """
     if not enabled:
         return [], AI_STATUS_DISABLED, 0
     if not _is_english(draft_language) or len(markdown or "") > DRAFT_REVIEW_MAX_DRAFT_CHARS:
         return [], AI_STATUS_SKIPPED, 0
+    prompt_markdown = mask(markdown) if mask is not None else markdown
     prompt = build_draft_review_prompt(
-        draft_markdown=markdown,
+        draft_markdown=prompt_markdown,
         role=(role or DEFAULT_WORKSPACE_ROLE).upper(),
         draft_title=draft_title,
         document_type=document_type,
@@ -651,6 +670,8 @@ async def ai_review(
         already_reported=[f["title"] for f in findings],
         categories=AI_CATEGORIES,
     )
+    if mask is not None and PROFILE_TOKEN_RE.search(prompt_markdown):
+        prompt = "{}\n\n{}".format(prompt, PROFILE_TOKEN_INSTRUCTION)
     try:
         async with asyncio.timeout(timeout_seconds if timeout_seconds > 0 else None):
             raw = await run_draft_review(prompt)
@@ -674,9 +695,39 @@ async def ai_review(
         return [], AI_STATUS_INVALID, 0
     kept, dropped = validate_ai_items(
         parsed, findings=findings, case_summary=case_summary, case_facts_brief=case_facts_brief,
-        draft_markdown=markdown,
+        draft_markdown=prompt_markdown,
     )
+    if unmask is not None:
+        kept = [_unmask_item(item, unmask) for item in kept]
     return kept, AI_STATUS_OK, dropped
+
+
+_ITEM_LIMITS = {
+    "title": TITLE_MAX, "detail": DETAIL_MAX, "location": LOCATION_MAX,
+    "applyInstruction": APPLY_MAX, "anchor": ANCHOR_MAX,
+}
+
+
+def _unmask_item(item: Dict[str, Any], unmask: Callable[[str], str]) -> Dict[str, Any]:
+    """SIM-237: restore advocate values in an AI item, within the field caps.
+
+    An anchor that no longer fits is dropped (the item keeps its fallback
+    placement); other fields are clipped.
+    """
+    out = dict(item)
+    for key, limit in _ITEM_LIMITS.items():
+        value = out.get(key)
+        if not isinstance(value, str) or "{{" not in value:
+            continue
+        restored = unmask(value)
+        if key == "anchor":
+            if len(restored) <= limit:
+                out[key] = restored
+            else:
+                out.pop(key, None)
+        else:
+            out[key] = _clip(restored, limit)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -770,11 +821,18 @@ async def review_draft(
     case_facts_brief: str = "",
     applicable_laws_brief: str = "",
     draft_language: Optional[str] = None,
+    profile_filled_keys: Optional[Set[str]] = None,
+    mask: Optional[Callable[[str], str]] = None,
+    unmask: Optional[Callable[[str], str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Review one delivered draft; ``None`` only if the free checks crashed.
 
     Never raises anything but ``asyncio.CancelledError``. Writes exactly one
     ``draft_review`` summary line (counts and codes only).
+
+    SIM-237: ``profile_filled_keys`` suppresses ``missing_field`` for the
+    template variables the advocates on record filled; ``mask``/``unmask``
+    keep the advocates' values out of the review prompt.
     """
     from app.core.config import settings
 
@@ -792,6 +850,7 @@ async def review_draft(
             unsupported_citations=unsupported_citations,
             citation_budget=citation_budget,
             draft_language=draft_language,
+            profile_filled_keys=profile_filled_keys,
         )
     except Exception as exc:
         logger.opt(exception=exc).warning("draft_review free checks failed; no review")
@@ -812,6 +871,8 @@ async def review_draft(
             draft_language=draft_language,
             timeout_seconds=float(getattr(settings, "draft_review_timeout_seconds", 45.0) or 0),
             enabled=bool(getattr(settings, "draft_review_ai_enabled", True)),
+            mask=mask,
+            unmask=unmask,
         )
     except asyncio.CancelledError:
         logger.warning("draft_review cancelled draft_chars={}", chars(markdown))
@@ -832,6 +893,7 @@ async def review_draft(
             gathered_facts=gathered_facts,
             is_filled=is_filled,
             unsupported_citations=unsupported_citations,
+            profile_filled_keys=profile_filled_keys,
         )
     except Exception as exc:
         logger.warning("draft_review check anchors failed: {}", type(exc).__name__)

@@ -285,7 +285,8 @@ and lists them in its comments panel
   emitted), then their `location` heading; `totals`, `citation` and
   `missing_field` on their marker; anything else, or an anchor not found, on
   the first body paragraph. Exact match first, then a normalised one; runs
-  are never split; markers never go inside `w:ins`/`w:del`;
+  are never split for these (SIM-239 fact comments split a run so the
+  comment covers only the fact); markers never go inside `w:ins`/`w:del`;
 - ordering: the export waits for the review just before its upload
   (`finalize_docx` hook), so the file is uploaded once, with its comments. A
   self-check, or any failure, ships the file without comments;
@@ -310,6 +311,51 @@ only `w:comment` by exactly `SimplerToday AI`; that display name is reserved;
 a clean download built with the contract's "Removing AI review comments";
 `draftReview.inDocument` passed through its review sanitiser. Frontend: the
 one-line note and the clean-download action.
+
+### The source of every date and amount (SIM-239)
+
+Behind `DRAFT_SOURCES_ENABLED` (default **false**), every English draft or
+revision lists where each of its dates and amounts comes from
+(`app/rag/draft_sources.py`, deterministic, no model call):
+
+- **Facts.** A date with day, month and year (`12.03.2024`, `12/3/24`,
+  `12th March 2024`, `12th day of March, 2024`, `March 12, 2024`,
+  `12-Mar-2024`, ISO; numeric dates day-first; `31.02.2024` is no date) and a
+  rupee amount of at least 100 with a marker (`Rs.`, `₹`, `INR`, `Rupees`)
+  or a lakh/crore unit. Not facts: placeholders and blanks, `<check total>`
+  markers and table total rows, the sections under a prayer, verification or
+  signature heading, `Date:`/`Place:` lines, a sentence citing a judgment,
+  SIM-237 advocate tokens, today's date (Asia/Kolkata), bare years, section
+  and paragraph numbers, amounts in words. At most 200 per draft.
+- **Matching.** Against the passages the panel attribution already holds
+  (`attributor_for`, cached per evidence version): every date and figure of
+  each passage is read once into an index (dates in every form
+  `page_kinds.date_forms` writes, plus "12th day of March, 2024"; figures as
+  `contains_figure` reads them, plus lakh/crore). The passage whose sentence
+  shares most words with the draft's sentence wins; an index, list of dates
+  or synopsis page only when nothing else has the fact. Statuses: `found`
+  (a `Citation`-shaped `source` with page, sheet/row or audio timestamp and
+  a verbatim quote), `provided` (the value is in the lawyer's chat answers),
+  `not_found`. Presence only: a date found but attached to the wrong event
+  is still `found`.
+- **Delivery.** `ai_response.draftSources`, stored as `last_draft_sources`
+  in the drafting session and echoed for the same version. Any `not_found`
+  adds one `unsourced_fact` review item (medium, counts only). Runs
+  alongside the export and the review, in a worker thread, bounded by
+  `DRAFT_SOURCES_TIMEOUT_SECONDS` (8 s); a timeout or error ships the draft
+  without sources. With SIM-234 on and `DRAFT_SOURCES_DOCX_COMMENTS_ENABLED`,
+  each fact also gets a Word comment (`Source: Annexure n — file, page p` or
+  `MEDIUM: Not found in the case documents`; never a quote), placed on its
+  n-th occurrence after the suggestion and placeholder comments, within the
+  500 limit.
+- **Logs.** One `draft_sources facts= found= provided= not_found= excluded=
+  capped= avoided_fallback= outcome= ms=` line per delivered draft with the
+  flag on; counts and codes only.
+
+Backend: accept the `unsourced_fact` category in `draft-review.util.ts`,
+pass `draftSources` through and store it with the version. Frontend: mark
+each fact in the draft view, show its source on hover or click and open the
+document at the page, row or timestamp.
 
 ### Advocates on record from the firm's directory (SIM-237)
 
@@ -450,8 +496,10 @@ Outbound:
 - Templates: process memory only, keyed by `(userId, templateId)`; global
   templates under a reserved owner, keyed by template id and version.
 - Draft sessions: the Qdrant workspace state cache (`drafting_session`),
-  including the last review (`last_draft_review`, SIM-230), erased with the
-  workspace.
+  including the last review (`last_draft_review`, SIM-230) and the last
+  draft sources (`last_draft_sources`, SIM-239), erased with the workspace.
+  The panel-attribution cache the sources read is cleared by the purge
+  (`attribution.forget_workspace`).
 - Template DOCX skeletons and generated drafts: cloud storage
   (`GCS_DOCX_BUCKET_NAME`, the same bucket the backend uses for
   `templates/`, `letterheads/`, `avatars/` and `audio/`). AI skeletons under
@@ -505,6 +553,13 @@ Outbound:
   table and exclusions, numbering, the block, validation, masking at every
   prompt site, the question and its answer, the Word-file pass, flag-off
   identity, logs, view, disconnect, stop and the purge sweep.
+- `tests/test_draft_sources.py`, `tests/test_draft_sources_hook.py`, the
+  SIM-239 tests in `tests/test_docx_review_comments.py` and
+  `tests/test_draft_review.py`, the `sources*` groups of
+  `tests/offline/verify_draft_revise_from_base.py`, the `draft sources` group
+  of `tests/offline/verify_rag.py` (local Qdrant, with a timing check) and
+  the attribution-cache check in `tests/offline/verify_workspace_lifecycle.py`
+  cover SIM-239.
 - `tests/test_draft_format.py` covers the chosen format (SIM-217): page,
   letterhead, court block, images, bad input, the export path and the
   session copy.
@@ -537,3 +592,4 @@ Outbound:
 | 2026-11-30 | Review suggestions and a readiness score after every draft (`ai_response.draftReview`) | SIM-230 |
 | 2026-12-03 | Review suggestions as Word comments in the delivered file (flag, default off); `draftReview.inDocument`; AI comments exempt from open changes and stripped on rewrite | SIM-234 |
 | 2026-12-03 | Advocates on record filled from the firm's directory; one "which advocates" question; `advocatesOnRecordSelected`; values masked from every prompt | SIM-237 |
+| 2026-12-03 | The source of every date and amount of a draft (`ai_response.draftSources`, flag, default off); `unsourced_fact` review item; optional Word comments per fact | SIM-239 |

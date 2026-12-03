@@ -143,7 +143,7 @@ delivery and never raises.
 |---|---|---|---|
 | `document_feature_response` | `featureType: str`, `workspaceId: str`, `userId: str`, `payload: object`, `metadata: Usage metadata` (envelope built in `_emit_document_feature`, `handlers/chat.py`) | `_emit_document_feature` and a few direct emits in `workspace_events.py`, `document_reload.py`, `run_control.py`, `objective_change.py` | The only event that clears a panel loader. Undelivered envelopes are buffered per `(workspaceId, featureType)` and re-sent on reconnect. Ingestion failure sends `{featureType: "document_assessments", workspaceId, userId, error: str, metadata}` |
 | `workspace:refresh` | `workspaceId: str`, `featureTypes: [str]`, `reason: str`, `refreshId: str`, `timestamp: str`, `userId?: str` (`_emit_workspace_refresh`, `handlers/objective_change.py`) | `_emit_workspace_refresh` | Arms one frontend loader per `featureTypes` entry. Each one needs a terminal `document_feature_response` |
-| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230; `inDocument?: bool`, SIM-234), `advocatesOnRecordSelected?: [str]` (SIM-237) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
+| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230; `inDocument?: bool`, SIM-234), `draftSources?: [DraftFactSource]` (SIM-239), `advocatesOnRecordSelected?: [str]` (SIM-237) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
 | `probing_prompts_response` | `workspaceId`, `userId`, `actionableId`, `chatId`, `chatType`, `viewType` (echoed), `prompts: [str]`, `timestamp?` (echoed), `metadata?: Usage metadata` (built in `_handle_probing_prompts_request`, `handlers/chat.py`) | `handlers/chat.py` | Throttled per workspace (`PROBING_THROTTLE_SECONDS`) |
 | `applicable_law_relevance_response` | `workspaceId: str`, `userId: str`, `law: object`, `requestId?: str` (`handlers/law_relevance.py`) | `handlers/law_relevance.py` | Sent after a `document_feature_response` with `featureType: "applicable_law_relevance"` carrying the same body |
 | `case_law_document_response` | `workspaceId: str`, `userId: str`, `accepted: bool`, `requestId?: str`, `caseLaw?: {citation?, court?, summary?, referenceUrl?, referenceName?: str, relevance: "High" \| "Medium" \| "Low"}`, `rejectionReason?: str` (`CaseLawDocumentResponse`) | `handlers/case_laws.py` | Echoes `requestId` |
@@ -217,6 +217,18 @@ Editor" instead of the card when it is true; the backend must pass it through
 its review sanitiser. Meaning change: `draftRefusal.comments` counts non-AI
 comments only, because the AI's own review comments are not open review state
 (the "open changes" rule in `docs/contracts/backend-ai-socket-events.md`).
+
+SIM-239 adds `ai_response.draftSources?` (additive, `DraftFactSource` in
+`app/socket/schemas.py`, behind `DRAFT_SOURCES_ENABLED`, default false):
+`{id: "f<version>-<n>", kind: "date" | "amount", text, start, end, value,
+status: "found" | "provided" | "not_found", source?: Citation}`, one per
+date/amount occurrence of `draftDocument.content`, matched in code by
+`app/rag/draft_sources.py` (no model call). Present only next to
+`draftDocument`; absent on a refusal, a non-English, translated or
+re-exported version, without stored evidence, on a timeout or error; `[]`
+when there are none. Echoed with the same version like `draftReview`; the
+same for a `view` collaborator. It also adds the `draftReview` category
+`unsourced_fact` (one count-only medium item when any fact is `not_found`).
 
 SIM-237 adds three optional `user_message_request` fields and one
 `ai_response` field (additive; `ADVOCATE_PROFILE_FILL_ENABLED`, default true).

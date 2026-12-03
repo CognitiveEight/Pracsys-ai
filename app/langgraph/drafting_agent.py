@@ -749,12 +749,32 @@ def _review_comments_enabled() -> bool:
     return bool(getattr(_settings, "draft_review_docx_comments_enabled", False))
 
 
-def _annotate_with_review(docx_bytes: bytes, review: Dict[str, Any], anchors: Dict[str, str]):
+def _draft_sources_enabled() -> bool:
+    """SIM-239 switch: the source of each date and amount of a draft."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_sources_enabled", False))
+
+
+def _draft_sources_comments_enabled() -> bool:
+    """SIM-239 switch: the sources as Word comments too (needs SIM-234 on)."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_sources_docx_comments_enabled", False))
+
+
+def _annotate_with_review(
+    docx_bytes: bytes,
+    review: Dict[str, Any],
+    anchors: Dict[str, str],
+    fact_items: Optional[List[Tuple[str, int, str]]] = None,
+):
     """Worker-thread body of the SIM-234 hook: the review's comment plan
-    written into ``docx_bytes``. Returns a ``CommentResult``; never raises."""
+    written into ``docx_bytes``. ``fact_items`` (SIM-239) are the fact
+    comments, placed last. Returns a ``CommentResult``; never raises."""
     from app.processing.docx_review_comments import add_review_comments, review_comment_items
 
-    return add_review_comments(docx_bytes, review_comment_items(review, anchors))
+    return add_review_comments(docx_bytes, review_comment_items(review, anchors, fact_items))
 
 
 def _comments_outcome_code(result: Any) -> str:
@@ -788,6 +808,21 @@ def _review_for_document(
     if _as_int(review.get("version")) != _as_int(draft_document.get("version")):
         return None
     return review
+
+
+def _sources_for_document(
+    session_state: Dict[str, Any], draft_document: Any
+) -> Optional[List[Dict[str, Any]]]:
+    """The stored ``draftSources`` when they describe ``draft_document``'s
+    version (SIM-239); the echo rule of :func:`_review_for_document`."""
+    if not _draft_sources_enabled() or not isinstance(draft_document, dict):
+        return None
+    stored = session_state.get("last_draft_sources")
+    if not isinstance(stored, dict) or not isinstance(stored.get("items"), list):
+        return None
+    if _as_int(stored.get("version")) != _as_int(draft_document.get("version")):
+        return None
+    return stored["items"]
 
 
 def _docx_delivery_fields(markdown: str, download_url: Optional[str]) -> Dict[str, Any]:
@@ -5030,6 +5065,8 @@ class DraftingAgent:
             "draftDocument": draft_document,
             # SIM-230: the review of the version returned, when there is one.
             "draftReview": _review_for_document(session_state, draft_document),
+            # SIM-239: the sources of its dates and amounts, same echo rule.
+            "draftSources": _sources_for_document(session_state, draft_document),
             "isDraft": is_draft_delivery,
             "session_state": session_state,
         }
@@ -7982,8 +8019,9 @@ OUTPUT FORMAT:
         session_state["last_draft_markdown"] = translated
         session_state["last_draft_document"] = translated_doc
         # SIM-230: the stored review describes the previous (untranslated)
-        # version; a translation gets no review.
+        # version; a translation gets no review (SIM-239: and no sources).
         session_state.pop("last_draft_review", None)
+        session_state.pop("last_draft_sources", None)
         session_state["last_assistant_message"] = translated
         session_state["open_questions"] = []
         # Per-turn delivery flag — consumed in handle_turn so BE marks
@@ -9561,6 +9599,36 @@ OUTPUT FORMAT:
         review: Optional[Dict[str, Any]] = None
         comments_on = False
         comments_state: Dict[str, Any] = {}
+        # SIM-239: the sources of the draft's dates and amounts, matched in
+        # code against the stored evidence, alongside the review and bounded
+        # by DRAFT_SOURCES_TIMEOUT_SECONDS. Turn-local, never detached.
+        sources_on = _draft_sources_enabled()
+        sources: Optional[Dict[str, Any]] = None
+        sources_state: Dict[str, Any] = {}
+
+        async def _bounded_sources() -> Optional[Dict[str, Any]]:
+            from app.core.config import settings as _settings
+            from app.rag.draft_sources import OUTCOME_TIMEOUT, draft_sources, log_outcome
+
+            timeout = float(getattr(_settings, "draft_sources_timeout_seconds", 8.0) or 0)
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(timeout if timeout > 0 else None):
+                    return await draft_sources(
+                        markdown,
+                        workspace_id=(
+                            session_state.get("workspace_id")
+                            or case_context.get("workspace_id") or ""
+                        ),
+                        version=new_version,
+                        gathered_facts=gathered if isinstance(gathered, dict) else {},
+                        is_filled=self._is_filled_value,
+                        draft_language=session_state.get("draft_language"),
+                    )
+            except TimeoutError:
+                log_outcome(OUTCOME_TIMEOUT, int((time.monotonic() - started) * 1000))
+                return None
+
         if _draft_review_enabled():
             from app.langgraph.draft_review import pop_comment_anchors, review_draft
 
@@ -9570,6 +9638,7 @@ OUTPUT FORMAT:
 
             async def _review() -> Optional[Dict[str, Any]]:
                 ready: Tuple[Optional[Dict[str, Any]], Dict[str, str]] = (None, {})
+                sources_task = asyncio.ensure_future(_bounded_sources()) if sources_on else None
                 try:
                     r = await review_draft(
                         markdown=markdown,
@@ -9593,6 +9662,18 @@ OUTPUT FORMAT:
                         draft_language=session_state.get("draft_language"),
                         **_advocate_review_kwargs((tpl or {}).get("interactive_variables")),
                     )
+                    if sources_task is not None:
+                        # SIM-239: merged before the anchors are popped (ids
+                        # are renumbered) and before the comments are written.
+                        found = await sources_task
+                        sources_state["result"] = found
+                        if r is not None and found:
+                            from app.langgraph.draft_review import add_findings
+                            from app.rag.draft_sources import unsourced_finding
+
+                            finding = unsourced_finding(found.get("items") or [])
+                            if finding:
+                                r = add_findings(r, [finding])
                     # Anchors are internal: removed before anything stores
                     # or emits the review, whether or not the flag is on.
                     ready = (r, pop_comment_anchors(r) if r else {})
@@ -9602,6 +9683,8 @@ OUTPUT FORMAT:
                         review_ready.cancel()
                     raise
                 finally:
+                    if sources_task is not None and not sources_task.done():
+                        sources_task.cancel()
                     if not review_ready.done():
                         review_ready.set_result(ready)
 
@@ -9613,8 +9696,18 @@ OUTPUT FORMAT:
                     comments_state.update(result=None, ms=0)
                     return docx
                 started = loop.time()
+                fact_args: List[Any] = []
+                found = sources_state.get("result")
+                if found and _draft_sources_comments_enabled():
+                    from app.rag.draft_sources import fact_comment_items
+
+                    facts = fact_comment_items(markdown, found.get("items") or [])
+                    if facts:
+                        fact_args.append(facts)
                 try:
-                    res = await asyncio.to_thread(_annotate_with_review, docx, r, anchors)
+                    res = await asyncio.to_thread(
+                        _annotate_with_review, docx, r, anchors, *fact_args
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -9630,6 +9723,12 @@ OUTPUT FORMAT:
                 _export(_annotate if comments_on else None),
                 _review(),
             )
+            sources = sources_state.get("result")
+        elif sources_on:
+            # SIM-239: sources without a review: no review item, no comments.
+            (download_url, tracked_changes, tracked_reason), sources = await asyncio.gather(
+                _export(), _bounded_sources(),
+            )
         else:
             download_url, tracked_changes, tracked_reason = await _export()
         if comments_on:
@@ -9643,7 +9742,7 @@ OUTPUT FORMAT:
             logger.info(
                 "draft_review_comments outcome={} placed={} suggestions={} placeholders={} "
                 "anchor_quote={} anchor_location={} anchor_marker={} fallback={} "
-                "limit_hit={} in_document={} ms={}",
+                "limit_hit={} in_document={} ms={} facts={} facts_unplaced={}",
                 "error" if comments_state.get("failed") else _comments_outcome_code(res),
                 res.placed if res is not None else 0,
                 res.suggestions if res is not None else 0,
@@ -9655,6 +9754,8 @@ OUTPUT FORMAT:
                 "yes" if res is not None and res.limit_hit else "no",
                 "yes" if in_document else "no",
                 comments_state.get("ms", 0),
+                getattr(res, "facts", 0) if res is not None else 0,
+                getattr(res, "facts_unplaced", 0) if res is not None else 0,
             )
 
         draft_document = {
@@ -9708,6 +9809,13 @@ OUTPUT FORMAT:
             session_state["last_draft_review"] = review
         else:
             session_state.pop("last_draft_review", None)
+        if sources is not None:
+            # SIM-239: same record and echo rule as the review.
+            session_state["last_draft_sources"] = {
+                "version": new_version, "items": sources.get("items") or [],
+            }
+        else:
+            session_state.pop("last_draft_sources", None)
         session_state["last_assistant_message"] = markdown
         if tracked_reason == TRACKED_REASON_TOO_MANY:
             # Tell the lawyer why this revision is a clean file, not
@@ -9822,8 +9930,10 @@ OUTPUT FORMAT:
         session_state["draft_status"] = "ready"
         session_state["current_draft_version"] = new_version
         session_state["last_draft_document"] = draft_document
-        # SIM-230: a re-export is a new version with no review of its own.
+        # SIM-230: a re-export is a new version with no review of its own
+        # (SIM-239: and no sources).
         session_state.pop("last_draft_review", None)
+        session_state.pop("last_draft_sources", None)
         session_state["last_assistant_message"] = markdown
         session_state["open_questions"] = []
         session_state["_draft_just_delivered"] = True

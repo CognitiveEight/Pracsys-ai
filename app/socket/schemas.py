@@ -1329,7 +1329,7 @@ class DraftReviewSuggestion(BaseModel):
     category: Literal[
         "placeholder", "missing_section", "missing_field", "citation", "totals",
         "standard_part", "legal_requisite", "missing_fact", "annexure",
-        "consistency", "formatting",
+        "consistency", "formatting", "unsourced_fact",
     ]
     severity: Literal["high", "medium", "low"]
     title: str = Field(..., max_length=120)
@@ -1404,6 +1404,30 @@ class Citation(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
 
+class DraftFactSource(BaseModel):
+    """SIM-239 (additive): one date or amount occurrence of ``draftDocument``.
+
+    ``text`` is ``draftDocument.content[start:end]`` (offsets in Unicode code
+    points; equal to JS UTF-16 offsets for English drafts). ``value`` is the
+    normalised fact: ISO ``YYYY-MM-DD``, or a decimal rupee string
+    (``"500000"``, ``"1250.50"``). ``status``: ``found`` (``source`` names the
+    case document, page or sheet/row or audio timestamp, and a verbatim
+    quote), ``provided`` (the lawyer gave it in the drafting chat) or
+    ``not_found``. Matched in code; no model call.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str
+    kind: Literal["date", "amount"]
+    text: str = Field(..., max_length=80)
+    start: int = Field(..., ge=0)
+    end: int = Field(..., ge=0)
+    value: str
+    status: Literal["found", "provided", "not_found"]
+    source: Optional[Citation] = None
+
+
 class AIResponsePayload(BaseModel):
     """
     Schema for ai_response event (AI_Maverick → Server).
@@ -1445,6 +1469,11 @@ class AIResponsePayload(BaseModel):
     # SIM-230 (additive): review of draftDocument's version. Absent when the
     # feature is off, without draftDocument, and on a draftRefusal turn.
     draftReview: Optional[DraftReview] = None
+    # SIM-239 (additive): one entry per date/amount occurrence of
+    # draftDocument's version. Absent when the feature is off, without
+    # draftDocument, on a draftRefusal, for a non-English draft, without
+    # stored evidence, on a timeout or error; [] when the draft states none.
+    draftSources: Optional[List[DraftFactSource]] = None
     # SIM-237 (additive): the directory ids the lawyer picked in chat for
     # "Which advocate(s) should appear on this draft?", in the order given.
     # Only on the turn the pick was mapped, and only when the asker may edit

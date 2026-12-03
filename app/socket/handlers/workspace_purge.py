@@ -624,7 +624,8 @@ class WorkspacePurgeMixin:
 
         # Panel-citation attributor (module-level, app/rag/attribution.py):
         # holds the case's evidence passages for up to its TTL, and an expired
-        # entry is only dropped when read again (SIM-244).
+        # entry is only dropped when read again (SIM-244). SIM-239's draft
+        # sources read it too.
         try:
             from app.rag.attribution import forget_workspace as forget_attribution
 

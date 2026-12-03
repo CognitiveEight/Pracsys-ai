@@ -1019,3 +1019,40 @@ async def test_no_comments_without_review_paths(model, monkeypatch, comments_on)
     assert _ai_comments(export.uploaded[-1]) == 0
     # The draft_file_build_request rebuild has no review and no hook.
     assert "finalize_docx" not in inspect.getsource(DraftingAgent.build_docx_from_text)
+
+
+# ---------------------------------------------------------------- SIM-239
+
+
+def test_add_findings():  # AC-24
+    review = R.build_review(
+        version=5,
+        findings=[R._item("placeholder", "high", "1 unfilled placeholder(s) in the draft",
+                          "These blanks are still in the draft: <Noticee Name>.", "Fill them.")],
+        ai_items=[_ai_item(1, severity="medium", anchor="called upon to pay", source="ai"),
+                  _ai_item(2, severity="low", source="ai")],
+        ai_status=R.AI_STATUS_TIMEOUT,
+    )
+    review["inDocument"] = True
+    before = review["score"]
+    finding = {"category": "unsourced_fact", "severity": "medium",
+               "title": "1 date not found in the case documents",
+               "detail": "Counts only.", "applyInstruction": "Ask me.", "source": "check"}
+    merged = R.add_findings(review, [finding])
+    assert [s["id"] for s in merged["suggestions"]] == ["r5-1", "r5-2", "r5-3", "r5-4"]
+    assert [(s["severity"], s["source"]) for s in merged["suggestions"]] == [
+        ("high", "check"), ("medium", "check"), ("medium", "ai"), ("low", "ai")]
+    assert merged["suggestions"][1]["category"] == "unsourced_fact"
+    assert merged["score"] == before - 7
+    assert merged["status"] == review["status"] == "partial"
+    assert merged["inDocument"] is True and merged["version"] == 5
+    # The internal anchor rides along with its item, under its new id.
+    assert R.pop_comment_anchors(merged) == {"r5-3": "called upon to pay"}
+    DraftReview(**merged)
+    assert R.add_findings(review, []) is review and R.add_findings(None, [finding]) is None
+
+
+def test_heading_of_matches_draft_headings():
+    md = "# LEGAL NOTICE\n**Facts**\nPRAYER\n| A | B |\nplain text line\n"
+    assert R.draft_headings(md) == ["LEGAL NOTICE", "Facts", "PRAYER"]
+    assert R.heading_of("| TOTAL | 5 |") is None and R.heading_of("plain text") is None

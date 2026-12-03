@@ -531,3 +531,142 @@ def test_review_comment_items_mapping():
     assert plan.placeholder_summary.title == "P"
     assert [(i.title, i.anchor_kind) for i in plan.items] == [
         ("Q", C.ANCHOR_QUOTE), ("L", C.ANCHOR_LOCATION), ("S", C.ANCHOR_NONE)]
+
+
+# ---------------------------------------------------------------- SIM-239 fact comments
+
+
+FACT_MD = """# LEGAL NOTICE
+
+1. The goods were delivered on 04.05.2025 against Rs. 7,777 promised earlier.
+
+2. Rs. 7,777 is demanded again in this notice.
+"""
+
+
+def _para_text_of_comment(data, cid):
+    root = _root(data)
+    for p in root.iter(W("p")):
+        if any(el.get(W("id")) == cid for el in p.iter(W("commentRangeStart"))):
+            return "".join(t.text or "" for t in p.iter(W("t")))
+    return None
+
+
+def test_fact_comments():  # AC-44
+    from app.rag.draft_sources import fact_comment_items
+
+    md = FACT_MD
+    second = md.rindex("Rs. 7,777")
+    entries = [
+        {"kind": "date", "text": "04.05.2025", "start": md.index("04.05.2025"),
+         "status": "found",
+         "source": {"annexure": 2, "fileName": "fictional-challan.pdf", "page": 4,
+                    "quote": "Fictional verbatim quote that stays out of the file."}},
+        {"kind": "amount", "text": "Rs. 7,777", "start": second, "status": "not_found"},
+    ]
+    facts = fact_comment_items(md, entries)
+    assert [f[1] for f in facts] == [1, 0]  # the flagged one is the second occurrence
+    plan = C.review_comment_items({"suggestions": []}, {}, facts)
+    res = C.add_review_comments(_docx(md), plan)
+    assert res.applied and res.facts == 2 and res.facts_unplaced == 0
+    comments = {c["paras"][0]: c for c in _comments(res.docx)}
+    flagged = comments["MEDIUM: Not found in the case documents"]
+    sourced = comments["Source: Annexure 2 — fictional-challan.pdf, page 4"]
+    assert flagged["author"] == sourced["author"] == AI_AUTHOR
+    assert _range_text(res.docx, flagged["id"]) == "Rs. 7,777"
+    assert "demanded again" in _para_text_of_comment(res.docx, flagged["id"])
+    assert _range_text(res.docx, sourced["id"]) == "04.05.2025"
+    blob = b"".join(_parts(res.docx).values())
+    assert b"Fictional verbatim quote" not in blob
+
+
+def test_fact_occurrence_missing_is_not_placed():
+    plan = C.review_comment_items(None, None, [("Rs. 7,777", 5, "MEDIUM: Not found")])
+    res = C.add_review_comments(_docx(FACT_MD), plan)
+    assert not res.applied and res.reason == C.REASON_NOTHING
+
+
+def test_fact_comments_share_limit():  # AC-45
+    fields = " ".join("<Field {}>".format(i) for i in range(498))
+    md = "# NOTICE\n\n{}\n\nOn 01.02.2025, 02.02.2025, 03.02.2025, 04.02.2025 and 05.02.2025.\n".format(
+        fields)
+    facts = [("04.02.2025", 0, "MEDIUM: Not found in the case documents"),
+             ("05.02.2025", 0, "MEDIUM: Not found in the case documents"),
+             ("01.02.2025", 0, "Source: Annexure 1 — fictional.pdf, page 1"),
+             ("02.02.2025", 0, "Source: Annexure 1 — fictional.pdf, page 2"),
+             ("03.02.2025", 0, "Source: Annexure 1 — fictional.pdf, page 3")]
+    records = []
+    sink = logger.add(lambda m: records.append(m.record), level="WARNING")
+    try:
+        res = C.add_review_comments(_docx(md), C.review_comment_items(None, None, facts))
+    finally:
+        logger.remove(sink)
+    texts = [c["paras"][0] for c in _comments(res.docx)]
+    assert len(texts) == 500 and res.placeholders == 498
+    assert texts.count("HIGH: Unfilled placeholder") == 498
+    assert texts.count("MEDIUM: Not found in the case documents") == 2
+    assert not any(t.startswith("Source:") for t in texts)
+    assert res.facts == 2 and res.limit_hit and res.skipped == 3
+    warn = [r["message"] for r in records if "limit_hit" in r["message"]]
+    assert warn == ["draft_review_comments limit_hit placed=500 skipped=3"]
+
+
+def test_no_facts_plan_unchanged():
+    """SIM-234 behaviour is untouched when no fact items are given."""
+    data = _docx(NOTICE_MD)
+    plan = _plan(_item("One"))
+    assert C.review_comment_items({"suggestions": []}).facts == ()
+    a = C.add_review_comments(data, plan)
+    b = C.add_review_comments(data, C.CommentPlan(plan.items, plan.placeholder_summary, ()))
+    assert (a.placed, a.suggestions, a.placeholders, a.fallback) == (
+        b.placed, b.suggestions, b.placeholders, b.fallback)
+    assert a.facts == 0 and a.facts_unplaced == 0
+
+
+async def _hook_turn(monkeypatch, *, fact_comments: bool):
+    from app.core.config import settings
+    from app.rag.attribution import Attributor
+    from tests.test_draft_review import _HookExport, _render, _state
+    from tests.test_draft_sources_hook import EVIDENCE, FACT_MD as HOOK_MD, _Agent
+
+    import app.rag.attribution as A
+    from app.ai.gemini_client import gemini_client
+
+    async def _review_model(prompt="", *_a, **kw):
+        return json.dumps({"suggestions": []})
+
+    async def _for(_ws):
+        return Attributor(EVIDENCE, {"invoice_doc": 1}, {"invoice_doc": "invoice.pdf"})
+
+    for name, value in (("draft_review_enabled", True), ("draft_review_ai_enabled", True),
+                        ("draft_review_docx_comments_enabled", True),
+                        ("draft_sources_enabled", True), ("draft_sources_timeout_seconds", 5.0),
+                        ("draft_sources_docx_comments_enabled", fact_comments),
+                        ("draft_totals_fix", False),
+                        ("draft_revisions_as_tracked_changes", False)):
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(gemini_client, "generate", _review_model)
+    monkeypatch.setattr(A, "attributor_for", _for)
+    _Agent(monkeypatch, render_md=HOOK_MD)
+    export = _HookExport()
+    from app.langgraph.drafting_agent import drafting_agent
+
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", export)
+    state = await _render(_state())
+    return state, _comments(export.uploaded[-1])
+
+
+async def test_fact_comments_in_delivered_file(monkeypatch):
+    state, comments = await _hook_turn(monkeypatch, fact_comments=True)
+    texts = [c["paras"][0] for c in comments]
+    assert texts.count("MEDIUM: Not found in the case documents") == 2
+    assert sum(t.startswith("Source: Annexure 1 — invoice.pdf, page 2") for t in texts) == 2
+    assert state["last_draft_review"].get("inDocument") is True
+
+
+async def test_fact_comments_flag_off(monkeypatch):  # AC-46
+    state, comments = await _hook_turn(monkeypatch, fact_comments=False)
+    texts = [c["paras"][0] for c in comments]
+    assert not any("Not found in the case documents" in t or t.startswith("Source:")
+                   for t in texts)
+    assert len(state["last_draft_sources"]["items"]) == 4

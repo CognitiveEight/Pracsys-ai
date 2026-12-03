@@ -70,6 +70,8 @@ SEVERITY_WEIGHTS = {"high": 15, "medium": 7, "low": 3}
 
 CHECK_CATEGORIES = (
     "placeholder", "missing_section", "missing_field", "citation", "totals", "standard_part",
+    # SIM-239: dates/amounts of the draft found in no case document.
+    "unsourced_fact",
 )
 AI_CATEGORIES = ("legal_requisite", "missing_fact", "annexure", "consistency", "formatting")
 
@@ -211,24 +213,32 @@ def _item(
     return out
 
 
+def heading_of(raw: str) -> Optional[str]:
+    """The heading text of one draft line, or None when it is not a heading:
+    a Markdown ``#`` line, a bold-only line or a short upper-case line (how a
+    draft without Markdown headings marks sections). Table rows never are."""
+    line = (raw or "").strip()
+    if not line or line.startswith("|"):
+        return None
+    m = _HEADING_MD_RE.match(line) or _BOLD_LINE_RE.match(line)
+    if m:
+        return m.group(1).strip("*_ :")
+    text = _NUMBERING_RE.sub("", line).strip("*_ :")
+    letters = [c for c in text if c.isalpha()]
+    if text and len(text) <= 100 and len(letters) >= 3 and (
+        sum(c.isupper() for c in letters) >= 0.8 * len(letters)
+    ):
+        return text
+    return None
+
+
 def draft_headings(markdown: str) -> List[str]:
-    """Headings of a draft: Markdown ``#`` lines, bold-only lines and short
-    upper-case lines (how a draft without Markdown headings marks sections)."""
+    """Headings of a draft, in order (see :func:`heading_of`)."""
     out: List[str] = []
     for raw in (markdown or "").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("|"):
-            continue
-        m = _HEADING_MD_RE.match(line) or _BOLD_LINE_RE.match(line)
-        if m:
-            out.append(m.group(1).strip("*_ :"))
-            continue
-        text = _NUMBERING_RE.sub("", line).strip("*_ :")
-        letters = [c for c in text if c.isalpha()]
-        if text and len(text) <= 100 and len(letters) >= 3 and (
-            sum(c.isupper() for c in letters) >= 0.8 * len(letters)
-        ):
-            out.append(text)
+        heading = heading_of(raw)
+        if heading is not None:
+            out.append(heading)
     return out
 
 
@@ -763,6 +773,45 @@ def build_review(
         "score": review_score(suggestions),
         "suggestions": suggestions,
     }
+
+
+def add_findings(
+    review: Optional[Dict[str, Any]], findings: Iterable[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """``review`` with extra free-check ``findings`` merged in (SIM-239).
+
+    Re-orders as :func:`build_review` does (severity, then free checks
+    first), renumbers ids ``r<version>-<n>`` and recomputes the score.
+    ``status`` and every other top-level key (``inDocument``, ...) are kept;
+    internal keys of an item (an ``anchor``) ride along with it.
+    """
+    extra = [dict(f) for f in findings or () if isinstance(f, dict)]
+    if not isinstance(review, dict) or not extra:
+        return review
+    merged = [
+        {k: v for k, v in s.items() if k != "id"}
+        for s in (review.get("suggestions") or []) if isinstance(s, dict)
+    ] + extra
+    rank = {s: i for i, s in enumerate(SEVERITIES)}
+    merged.sort(key=lambda s: (rank.get(s.get("severity"), len(SEVERITIES)),
+                               0 if s.get("source") == "check" else 1))
+    version = _as_version(review.get("version"))
+    suggestions = []
+    for n, item in enumerate(merged, start=1):
+        out = {"id": "r{}-{}".format(version, n)}
+        out.update(item)
+        suggestions.append(out)
+    result = dict(review)
+    result["suggestions"] = suggestions
+    result["score"] = review_score(suggestions)
+    return result
+
+
+def _as_version(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def pop_comment_anchors(review: Optional[Dict[str, Any]]) -> Dict[str, str]:

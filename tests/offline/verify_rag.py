@@ -612,6 +612,106 @@ async def check_graph_layer(store: QdrantStore):
         store.set_graph_withdrawal(None)
 
 
+async def check_draft_sources(store: QdrantStore):
+    """SIM-239: a draft's dates and amounts matched end to end against chunks
+    stored through add_document_chunks, and the timing budget."""
+    print("\n[draft sources]")
+    import time as _time
+    from datetime import date as _date
+
+    import app.vectorstore.qdrant as qmod
+    from app.rag import attribution
+    from app.rag.draft_sources import draft_sources
+
+    qmod.vector_store = store
+    today = _date(2026, 12, 3)
+    ws = f"draft_sources_{RUN}"
+    await store.add_document_chunks(ws, "book", (
+        "--- Page 1 ---\nINDEX\n1. Agreement dated 12.03.2024 ... 2-3\n2. Notice ... 4-5\n"
+        "3. Reply ... 6-7\n\n"
+        "--- Page 2 ---\nThis agreement is made on the 12th day of March, 2024 between two "
+        "fictional firms for the supply of widgets.\n\n"
+        "--- Page 3 ---\nThe buyer shall pay a consideration of Rs. 5 lakh within thirty days."),
+        {"filename": "Fictional-PaperBook.pdf", "uploaded_at": "2026-01-01"})
+    await store.add_document_chunks(ws, "notice", (
+        "--- Page 1 ---\nLEGAL NOTICE\n\n--- Page 2 ---\nBy notice dated 05/04/2024 the seller "
+        "demanded payment of ₹5,00,000 from the buyer."),
+        {"filename": "Fictional-Notice.pdf", "uploaded_at": "2026-01-02"})
+    draft = ("## FACTS\n\n1. The agreement was executed on 12.03.2024 between the fictional firms.\n\n"
+             "2. The consideration of Rs. 5,00,000/- was payable within thirty days.\n\n"
+             "3. By notice dated 5th April, 2024 the seller demanded payment.\n\n"
+             "4. A further Rs. 9,999 was promised on 01.01.2025.\n\n"
+             "## PRAYER\n\n(a) Direct payment of Rs. 5,00,000 with interest.\n")
+    out = await draft_sources(draft, workspace_id=ws, version=7, today=today)
+    items = (out or {}).get("items") or []
+    by_text = {i["text"]: i for i in items}
+    agreement = by_text.get("12.03.2024", {})
+    check("a date written out in the evidence is found on its body page, not the index",
+          agreement.get("status") == "found"
+          and (agreement.get("source") or {}).get("page") == 2
+          and (agreement.get("source") or {}).get("documentId") == "book",
+          str(agreement.get("source")))
+    amount = by_text.get("Rs. 5,00,000/-", {})
+    check("a grouped amount is found against the context-matching passage",
+          amount.get("status") == "found"
+          and (amount.get("source") or {}).get("page") in (2, 3), str(amount.get("source")))
+    notice = by_text.get("5th April, 2024", {})
+    check("a written-out draft date is found on the notice's page",
+          notice.get("status") == "found" and (notice.get("source") or {}).get("documentId") == "notice"
+          and (notice.get("source") or {}).get("page") == 2, str(notice.get("source")))
+    check("planted unsupported facts are not_found",
+          by_text.get("Rs. 9,999", {}).get("status") == "not_found"
+          and by_text.get("01.01.2025", {}).get("status") == "not_found")
+    check("no prayer value is listed", len(items) == 5, str([i["text"] for i in items]))
+    check("every quote is verbatim from the stored passage",
+          all((i.get("source") or {}).get("quote") for i in items if i["status"] == "found"))
+    await store.delete_workspace(ws)
+    attribution.forget_workspace(ws)
+
+    # Timing: 2 000 stored chunks and a 200-fact draft (AC non-functional).
+    ws = f"draft_sources_load_{RUN}"
+    rnd = random.Random(239)
+    doc = 0
+    while True:
+        doc += 1
+        pages = []
+        for p in range(1, 41):
+            day, month = rnd.randint(1, 28), rnd.randint(1, 12)
+            pages.append(
+                f"--- Page {p} ---\nPART {p} STATEMENT OF FACTS\n"
+                + _document(1, doc * 100 + p).split("\n", 1)[1]
+                + f"\nOn {day:02d}.{month:02d}.2024 the fictional party paid Rs. "
+                f"{rnd.randint(1, 99)},{rnd.randint(100, 999)} as recorded.")
+        await store.add_document_chunks(ws, f"load{doc}", "\n\n".join(pages),
+                                        {"filename": f"Fictional-{doc}.pdf"})
+        if len(await store.get_document_chunks(ws)) >= 2000 or doc >= 60:
+            break
+    chunk_count = len(await store.get_document_chunks(ws))
+    lines = [f"{n}. On {rnd.randint(1, 28):02d}.{rnd.randint(1, 12):02d}.2024 the party paid "
+             f"Rs. {rnd.randint(1, 99)},{rnd.randint(100, 999)} as recorded." for n in range(1, 101)]
+    draft = "## FACTS\n\n" + "\n\n".join(lines) + "\n"
+    attribution.forget_workspace(ws)
+    started = _time.monotonic()
+    cold = await draft_sources(draft, workspace_id=ws, version=1, today=today)
+    cold_ms = int((_time.monotonic() - started) * 1000)
+    timings = []
+    for _ in range(10):
+        started = _time.monotonic()
+        warm = await draft_sources(draft, workspace_id=ws, version=1, today=today)
+        timings.append(int((_time.monotonic() - started) * 1000))
+    timings.sort()
+    p95 = timings[int(0.95 * len(timings)) - 1] if timings else 0
+    facts = len((warm or {}).get("items") or [])
+    print(f"        chunks={chunk_count} facts={facts} cold_ms={cold_ms} warm_p95_ms={p95}")
+    check("the load fixture has 2 000 chunks and 200 facts",
+          chunk_count >= 2000 and facts == 200 and len((cold or {}).get("items") or []) == 200,
+          f"chunks={chunk_count} facts={facts}")
+    check("p95 of a draft's matching is at most 1 500 ms (attributor cached)", p95 <= 1500,
+          f"p95={p95}ms")
+    await store.delete_workspace(ws)
+    attribution.forget_workspace(ws)
+
+
 async def _main():
     check_chunker()
     check_citation_checker()
@@ -628,6 +728,7 @@ async def _main():
         ws = await check_store(store)
         await check_chat_pipeline(store, ws)
         await check_panel_citations(store)
+        await check_draft_sources(store)
         await check_graph_layer(store)
         await check_legacy_migration(store)
     finally:

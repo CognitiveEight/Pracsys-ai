@@ -53,6 +53,16 @@ _CACHE_TTL_SECONDS = 120.0
 _cache: Dict[str, Tuple[float, int, "Attributor"]] = {}
 
 
+def forget_workspace(workspace_id: str) -> bool:
+    """Drop the cached attributor (and its evidence text) for a workspace.
+
+    Called by the workspace purge. Returns True when an entry was removed.
+    """
+    if not workspace_id:
+        return False
+    return _cache.pop(workspace_id, None) is not None
+
+
 class Attributor:
     """Matches statements to stored evidence passages for one workspace."""
 

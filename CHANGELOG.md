@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SIM-239: the source of every date and amount in a draft.** Behind the
+  new flag `DRAFT_SOURCES_ENABLED` (**default false**), each English draft or
+  revision delivered by the Drafting Assistant has its dates (full day, month
+  and year, Indian forms, day-first) and rupee amounts (`Rs.`/`₹`/`INR`/
+  `Rupees`, lakh/crore, Indian or Western grouping) matched in code against
+  the case's stored evidence passages (`app/rag/draft_sources.py`; no model,
+  embedding or search call). Each occurrence is `found` (document, annexure,
+  page, or spreadsheet sheet/row, or audio timestamp, and a verbatim quote;
+  a paper-book index / list of dates / synopsis page only as a last resort),
+  `provided` (the lawyer gave the value in the drafting chat) or
+  `not_found`. Not facts: placeholders and blanks, `<check total>` markers
+  and table total rows, the prayer, verification and signature sections,
+  `Date:`/`Place:` lines, case-law citation sentences, advocate tokens, the
+  draft's own date, bare years, section numbers, amounts in words, anything
+  in a non-English draft. Runs alongside the export and the SIM-230 review,
+  in a worker thread, bounded by `DRAFT_SOURCES_TIMEOUT_SECONDS` (8 s); a
+  timeout or error ships the draft and review without sources. At most 200
+  facts per draft. With SIM-234's comments on and
+  `DRAFT_SOURCES_DOCX_COMMENTS_ENABLED` (**default false**), each fact also
+  gets a Word comment (its source, or "Not found in the case documents"),
+  after the suggestion and placeholder comments, within the 500 limit.
+  **Socket payload changes:** new optional `ai_response.draftSources`
+  (`[DraftFactSource]`, additive: `{id, kind, text, start, end, value,
+  status, source?}`, `source` in the `Citation` shape), re-sent with the
+  same `draftDocument.version` like `draftReview`; and a **new
+  `draftReview.suggestions[].category` value `unsourced_fact`** (one
+  count-only, medium free-check item, "N dates and amounts not found in the
+  case documents"; values never in the text). The category widens a closed
+  enum: the backend's `draft-review.util.ts` must accept it before the flag
+  goes on. **Purge fix:** the workspace purge now clears the module-level
+  panel-attribution cache (`app.rag.attribution.forget_workspace`, same
+  name and signature as SIM-244), which holds the case's evidence text.
+  Frontend: mark each fact in the draft view and open its source.
+
 - **SIM-234: draft review suggestions as comments in the editor.** Behind
   the new flag `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED` (**default false**), every
   draft delivered with a SIM-230 review carries that review in its Word file

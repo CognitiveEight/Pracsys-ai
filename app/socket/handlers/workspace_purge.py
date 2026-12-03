@@ -622,6 +622,22 @@ class WorkspacePurgeMixin:
                 ledger_error,
             )
 
+        # Panel-citation attributor (module-level, app/rag/attribution.py):
+        # holds the case's evidence passages for up to its TTL, and an expired
+        # entry is only dropped when read again (SIM-244). SIM-239's draft
+        # sources read it too.
+        try:
+            from app.rag.attribution import forget_workspace as forget_attribution
+
+            if forget_attribution(workspace_id):
+                removed += 1
+        except Exception as attribution_error:  # pragma: no cover - best effort
+            logger.debug(
+                "Clearing attribution cache failed (workspace={}): {}",
+                workspace_id,
+                attribution_error,
+            )
+
         # Scalars pointing at this workspace: leaving them set would make the
         # reconnect re-emit path try to republish a purged workspace's panels.
         if getattr(self, "_pending_reemits", {}).pop(workspace_id, None) is not None:

@@ -436,6 +436,14 @@ class Settings(BaseSettings):
     # after the review. Keep false until the backend's open-changes scanner
     # exempts AI comments in that environment, or every revision is refused.
     draft_review_docx_comments_enabled: bool = False
+    # SIM-239: link each date and amount of a delivered English draft to the
+    # case document that states it (ai_response.draftSources), deterministic
+    # (no model call), bounded by the timeout. Not-found facts add one
+    # "unsourced_fact" review item. DOCX_COMMENTS also writes them into the
+    # Word file, only when SIM-234's comments flag is on too.
+    draft_sources_enabled: bool = False
+    draft_sources_timeout_seconds: float = 8.0
+    draft_sources_docx_comments_enabled: bool = False
     # SIM-237: fill advocate placeholders from the case's advocates on record
     # (user_message_request.advocatesOnRecord / advocateDirectory /
     # assistingAdvocate), ask once when the case has no list, and mask the

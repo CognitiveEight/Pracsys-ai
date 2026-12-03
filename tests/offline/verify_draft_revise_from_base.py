@@ -55,6 +55,16 @@ SIM-237 (advocates on record filled from the firm's directory):
  25a. advocate_shared    — owner and an edit collaborator, each with their own
                            junior: same advocates on record, junior slots differ
 
+SIM-239 (sources of the draft's dates and amounts; flag pinned per group):
+ 26. sources             — ai_response.draftSources validates, found/not_found
+                           per fact, draftReview carries unsourced_fact; a
+                           second send gets its own version's sources
+ 27. sources_refusal     — a draftRefusal turn: no draftSources, no evidence read
+ 28. sources_view        — a view collaborator gets the owner's draftSources; the
+                           unsourced_fact item has no applyInstruction
+ 29. sources_disconnect  — the buffered reply keeps draftSources
+ 30. sources_stop        — a stop during matching does not cancel the turn
+
 USAGE
     python tests/offline/verify_draft_revise_from_base.py
     python tests/offline/verify_draft_revise_from_base.py --list
@@ -894,6 +904,181 @@ async def check_advocate_shared():
     check("no junior value in any model prompt",
           not any(j in p for p in ADV_PROMPTS for j in ("Arjun Juniorly", "Meera Assistwala")))
 
+# ---------------------------------------------------------------- SIM-239
+
+SOURCES_MD = (
+    "# LEGAL NOTICE\n\n## Facts\n\nThe fictional goods were delivered on 03.03.2026 against "
+    "invoice FW-0001 for Rs. 1,20,000/-.\n\nA further Rs. 7,777 was promised on 15.04.2026."
+    "\n\n## Demand\n\nPay in fifteen days.\n"
+)
+SOURCES_EVIDENCE = [{
+    "content": "--- Page 2 ---\nFictional Widgets delivered the goods on 03.03.2026 against "
+               "invoice FW-0001 for Rs 1,20,000.",
+    "original_document_id": "invoice_doc", "document_id": "invoice_doc_chunk_0",
+    "metadata": {"page_start": 2, "page_end": 2},
+}]
+EVIDENCE_READS = []
+
+
+def _install_sources(base_bytes, *, before_read=None):
+    """_install, plus a render with dates and amounts and a stubbed evidence
+    read (``attributor_for``) over one fictional passage."""
+    import app.rag.attribution as A
+    from app.rag.attribution import Attributor
+
+    _install(base_bytes)
+    EVIDENCE_READS.clear()
+
+    async def _render(prompt="", *_a, **_kw):
+        MODEL_CALLS.append("render")
+        return SOURCES_MD
+
+    async def _for(_ws):
+        EVIDENCE_READS.append(True)
+        if before_read is not None:
+            await before_read()
+        return Attributor(SOURCES_EVIDENCE, {"invoice_doc": 1}, {"invoice_doc": "invoice.pdf"})
+
+    _gc.gemini_client.generate_longform = _render
+    A.attributor_for = _for
+
+
+def _sources_on(on=True):
+    settings.draft_sources_enabled = on
+    settings.draft_sources_timeout_seconds = 5.0
+
+
+def _unsourced(resp):
+    return [s for s in ((resp or {}).get("draftReview") or {}).get("suggestions") or []
+            if s.get("category") == "unsourced_fact"]
+
+
+async def check_sources():
+    print("\n[26] SIM-239 draftSources on a delivered draft (and a second send)")
+    _sources_on()
+    try:
+        _install_sources(_docx())
+        first = await _run(_payload())
+        EMITS.clear()
+        second = await _run(_payload())
+    finally:
+        _sources_on(False)
+    doc = (first or {}).get("draftDocument") or {}
+    items = (first or {}).get("draftSources") or []
+    check("draftSources present", len(items) == 4, str(len(items)))
+    check("statuses per fact",
+          [(i["kind"], i["status"]) for i in items] == [
+              ("date", "found"), ("amount", "found"), ("amount", "not_found"),
+              ("date", "not_found")])
+    check("text is content[start:end]",
+          all(doc.get("content", "")[i["start"]:i["end"]] == i["text"] for i in items))
+    src = (items[0] if items else {}).get("source") or {}
+    check("found source carries page and file",
+          src.get("page") == 2 and src.get("fileName") == "invoice.pdf")
+    check("ids follow the version", [i["id"] for i in items][:1] == ["f5-1"])
+    check("draftReview carries unsourced_fact", len(_unsourced(first)) == 1)
+    check("payload validates", _validates(first))
+    ids2 = [i["id"] for i in (second or {}).get("draftSources") or []]
+    check("second send: its own version's sources",
+          ((second or {}).get("draftDocument") or {}).get("version") == 6 and ids2[:1] == ["f6-1"],
+          str(ids2[:1]))
+    check("second send validates", _validates(second))
+
+
+async def check_sources_refusal():
+    print("\n[27] SIM-239 refusal turn")
+    _sources_on()
+    try:
+        _install_sources(_docx(tracked=True, comment=True))
+        resp = await _run(_payload(draftId="draft_fictional_7", baseVersion=5, baseDocumentUrl=URL))
+    finally:
+        _sources_on(False)
+    check("draftRefusal sent", bool((resp or {}).get("draftRefusal")))
+    check("no draftSources", "draftSources" not in (resp or {}))
+    check("no evidence read", EVIDENCE_READS == [])
+    check("payload validates", _validates(resp))
+
+
+async def check_sources_view():
+    print("\n[28] SIM-239 view collaborator")
+    viewer = "user_fictional_viewer"
+    hydrate = H.__dict__.get("_hydrate_workspace_caches")
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    _sources_on()
+    try:
+        _install_sources(_docx())
+        owner = await _run(_payload())
+        _install_sources(_docx())
+        H._hydrate_workspace_caches = _no_hydrate
+        P._participants[WS] = {viewer: {"userId": viewer, "name": "", "permission": "view"}}
+        await H.on_user_message_request({
+            "content": "Add a demand paragraph.", "chatType": "DRAFTING_ASSISTANT",
+            "workspaceId": WS, "userId": OWNER, "chatId": "chat_fictional_sim239_view",
+            "timestamp": "2026-12-03T10:00:00Z", "actionableId": "draft_session_fictional",
+            "askedBy": {"userId": viewer, "name": ""},
+        })
+    finally:
+        _sources_on(False)
+        P.clear_participants(WS)
+        if hydrate is None:
+            H.__dict__.pop("_hydrate_workspace_caches", None)
+        else:
+            H._hydrate_workspace_caches = hydrate
+    out = [p for e, p in EMITS if e == "ai_response"]
+    resp = out[-1] if out else {}
+    check("viewer gets the owner's draftSources",
+          bool(resp.get("draftSources"))
+          and resp.get("draftSources") == (owner or {}).get("draftSources"))
+    check("unsourced_fact item without applyInstruction",
+          bool(_unsourced(resp)) and all("applyInstruction" not in s for s in _unsourced(resp)))
+    check("owner's item keeps its applyInstruction",
+          bool(_unsourced(owner)) and all(s.get("applyInstruction") for s in _unsourced(owner)))
+    check("payload validates", _validates(resp))
+
+
+async def check_sources_disconnect():
+    print("\n[29] SIM-239 undelivered reply")
+
+    class _DroppingSocket(_FakeSocket):
+        async def emit_ai_response(self, payload):
+            EMITS.append(("ai_response", payload))
+            return False
+
+    _sources_on()
+    H._socket_client = _DroppingSocket()
+    try:
+        _install_sources(_docx())
+        await _run(_payload())
+    finally:
+        H._socket_client = _FakeSocket()
+        _sources_on(False)
+    pending = H._pending_ai_responses.pop("chat_fictional_sim219", None) or {}
+    check("payload buffered for the reconnect", bool(pending))
+    check("buffered payload carries draftSources", len(pending.get("draftSources") or []) == 4)
+
+
+async def check_sources_stop():
+    print("\n[30] SIM-239 stop arrives during matching")
+    from app.socket.handlers.run_control import CANCELLABLE_RUN_EVENTS
+
+    async def _stop_arrives():
+        H._run_epochs[WS] = H._run_epochs.get(WS, 0) + 1
+
+    _sources_on()
+    try:
+        _install_sources(_docx(), before_read=_stop_arrives)
+        resp = await _run(_payload())
+    finally:
+        _sources_on(False)
+        H._run_epochs.pop(WS, None)
+    check("user_message_request is not cancellable",
+          "user_message_request" not in CANCELLABLE_RUN_EVENTS)
+    check("the turn was not cancelled: reply sent", bool(resp))
+    check("the reply carries draftSources", len((resp or {}).get("draftSources") or []) == 4)
+
 
 CHECKS = [
     ("schema", check_schema),
@@ -920,6 +1105,11 @@ CHECKS = [
     ("advocate_stop", check_advocate_stop),
     ("advocate_purge", check_advocate_purge),
     ("advocate_shared", check_advocate_shared),
+    ("sources", check_sources),
+    ("sources_refusal", check_sources_refusal),
+    ("sources_view", check_sources_view),
+    ("sources_disconnect", check_sources_disconnect),
+    ("sources_stop", check_sources_stop),
 ]
 
 
@@ -933,6 +1123,9 @@ async def main():
     settings.draft_review_docx_comments_enabled = False
     # SIM-237: on (its default), so the advocate groups run whatever .env says.
     settings.advocate_profile_fill_enabled = True
+    # SIM-239: off unless a sources group turns it on (default false).
+    settings.draft_sources_enabled = False
+    settings.draft_sources_docx_comments_enabled = False
     for _, fn in CHECKS:
         if asyncio.iscoroutinefunction(fn):
             await fn()

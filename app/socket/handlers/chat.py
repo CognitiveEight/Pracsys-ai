@@ -591,7 +591,7 @@ class ChatMixin:
         Builds a lightweight case-context dict from already-cached panels,
         invokes the drafting agent, and emits an augmented `ai_response`
         with `draftStatus`, `openQuestions`, and (when ready) `draftDocument`
-        and its `draftReview` (SIM-230). A `view` collaborator
+        and its `draftReview` (SIM-230) and `draftSources` (SIM-239). A `view` collaborator
         (``mutations_allowed`` false) gets the review without any
         `applyInstruction`; drafting itself stays open to them (SIM-219).
         """
@@ -769,6 +769,11 @@ class ChatMixin:
 
                 draft_review = strip_apply_instructions(draft_review)
             ai_response_payload["draftReview"] = draft_review
+        # SIM-239: the sources of the returned version's dates and amounts,
+        # only next to it. Read-only, so a `view` collaborator gets the same.
+        draft_sources = turn.get("draftSources")
+        if draft_sources is not None and "draftDocument" in ai_response_payload:
+            ai_response_payload["draftSources"] = draft_sources
         # SIM-219: the agent refused to revise the backend's latest version
         # (open tracked changes / comments, or the file could not be read).
         # Sent instead of draftDocument; no model was called this turn.
@@ -777,6 +782,7 @@ class ChatMixin:
             ai_response_payload["draftRefusal"] = draft_refusal
             ai_response_payload.pop("draftDocument", None)
             ai_response_payload.pop("draftReview", None)
+            ai_response_payload.pop("draftSources", None)
         # SIM-237: the lawyer's chat pick of advocates, saved to the case by
         # the backend. A case mutation: never sent for a `view` asker.
         selected_advocates = turn.get("advocatesOnRecordSelected")

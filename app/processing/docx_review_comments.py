@@ -21,6 +21,7 @@ text, anchors, labels, draft text or the author.
 
 from __future__ import annotations
 
+import copy
 import io
 import re
 import zipfile
@@ -189,20 +190,39 @@ class CommentItem:
 
 
 @dataclass(frozen=True)
+class FactCommentItem:
+    """SIM-239: a comment on one fact occurrence of the draft. ``occurrence``
+    is the index of this occurrence among identical strings of ``text``;
+    ``comment`` is the whole comment text (no severity prefix is added)."""
+
+    text: str
+    occurrence: int
+    comment: str
+
+
+@dataclass(frozen=True)
 class CommentPlan:
     """What to write: the suggestion comments, and the ``placeholder``
     suggestion's summary comment (placed only when no occurrence comment
-    was, or when the safety limit is hit)."""
+    was, or when the safety limit is hit).
+
+    ``facts`` (SIM-239) come last, after the placeholder occurrences, within
+    the same safety limit."""
 
     items: Tuple[CommentItem, ...] = ()
     placeholder_summary: Optional[CommentItem] = None
+    facts: Tuple[FactCommentItem, ...] = ()
 
 
 def review_comment_items(
-    review: Optional[Dict[str, Any]], anchors: Optional[Dict[str, str]] = None
+    review: Optional[Dict[str, Any]],
+    anchors: Optional[Dict[str, str]] = None,
+    fact_items: Optional[Sequence[Tuple[str, int, str]]] = None,
 ) -> CommentPlan:
     """The comment plan for a review. ``anchors`` maps a suggestion id to its
     internal anchor text (:func:`app.langgraph.draft_review.pop_comment_anchors`).
+    ``fact_items`` (SIM-239) are ``(text, occurrence, comment)`` triples, in
+    the order they are to be placed.
 
     AI items anchor on their quote, then their ``location`` heading; check
     items on their deterministic marker (totals marker, flagged citation,
@@ -229,7 +249,12 @@ def review_comment_items(
         else:
             kind = ANCHOR_NONE
         items.append(CommentItem(severity, title, detail, anchor, kind))
-    return CommentPlan(tuple(items), summary)
+    facts = tuple(
+        FactCommentItem(str(text), int(occurrence), str(comment))
+        for text, occurrence, comment in (fact_items or ())
+        if text and comment and isinstance(occurrence, int) and occurrence >= 0
+    )
+    return CommentPlan(tuple(items), summary, facts)
 
 
 # ---------------------------------------------------------------- Word side
@@ -260,18 +285,62 @@ def _paragraphs(root) -> List[_Para]:
     for p in body.iter(_P):
         if _in_skipped(p):
             continue
-        parts: List[str] = []
-        spans: List[Tuple[int, int, Any]] = []
-        pos = 0
-        for r in _owned_runs(p):
-            for c in r:
-                t = _child_text(c)
-                if t:
-                    parts.append(t)
-                    spans.append((pos, pos + len(t), r))
-                    pos += len(t)
-        out.append(_Para(p, "".join(parts), spans))
+        text, spans = _para_spans(p)
+        out.append(_Para(p, text, spans))
     return out
+
+
+def _para_spans(p) -> Tuple[str, List[Tuple[int, int, Any]]]:
+    """A paragraph's text and ``(start, end, run)`` per text-bearing child."""
+    parts: List[str] = []
+    spans: List[Tuple[int, int, Any]] = []
+    pos = 0
+    for r in _owned_runs(p):
+        for c in r:
+            t = _child_text(c)
+            if t:
+                parts.append(t)
+                spans.append((pos, pos + len(t), r))
+                pos += len(t)
+    return "".join(parts), spans
+
+
+def _split_run_at(para: _Para, pos: int) -> None:
+    """SIM-239: split the run holding character ``pos`` of ``para`` in two, so
+    a comment range can start or end exactly there. Only a plain ``w:t`` is
+    split; anything else leaves the run whole (the range widens to it)."""
+    for s, e, r in para.spans:
+        if not s < pos < e:
+            continue
+        run_start = min(ss for ss, _ee, rr in para.spans if rr is r)
+        at = run_start
+        for child in list(r):
+            t = _child_text(child)
+            if not t:
+                continue
+            if at < pos < at + len(t):
+                if child.tag != _T:
+                    return
+                cut = pos - at
+                twin = etree.Element(_R)
+                for key, value in r.attrib.items():
+                    twin.set(key, value)
+                rpr = r.find(W("rPr"))
+                if rpr is not None:
+                    twin.append(copy.deepcopy(rpr))
+                tail = etree.SubElement(twin, _T)
+                tail.set(_XML_SPACE, "preserve")
+                tail.text = child.text[cut:]
+                child.text = child.text[:cut]
+                child.set(_XML_SPACE, "preserve")
+                children = list(r)
+                for later in children[children.index(child) + 1:]:
+                    twin.append(later)
+                r.addnext(twin)
+                para.text, para.spans = _para_spans(para.p)
+                return
+            at += len(t)
+        return
 
 
 def _find(paras: List[_Para], anchor: str) -> Optional[Tuple[_Para, int, int]]:
@@ -291,6 +360,36 @@ def _find(paras: List[_Para], anchor: str) -> Optional[Tuple[_Para, int, int]]:
         i = norm.find(want)
         if i >= 0:
             return para, idx[i], idx[i + len(want) - 1] + 1
+    return None
+
+
+def _find_nth(paras: List[_Para], text: str, occurrence: int) -> Optional[Tuple[_Para, int, int]]:
+    """The ``occurrence``-th (0-based) occurrence of ``text`` in the body
+    paragraphs (SIM-239), counted left to right without overlap: exact, then
+    normalised. Never crosses a paragraph; ``None`` when there are fewer."""
+    raw = text or ""
+    if not raw.strip() or occurrence < 0:
+        return None
+    seen = 0
+    for para in paras:
+        i = para.text.find(raw)
+        while i >= 0:
+            if seen == occurrence:
+                return para, i, i + len(raw)
+            seen += 1
+            i = para.text.find(raw, i + len(raw))
+    want = normalise_anchor(raw)
+    if not want:
+        return None
+    seen = 0
+    for para in paras:
+        norm, idx = normalise_with_map(para.text)
+        i = norm.find(want)
+        while i >= 0:
+            if seen == occurrence:
+                return para, idx[i], idx[i + len(want) - 1] + 1
+            seen += 1
+            i = norm.find(want, i + len(want))
     return None
 
 
@@ -371,8 +470,14 @@ class _Placer:
         self.comments.append(c)
         return cid
 
-    def place(self, target: Tuple[_Para, int, int], title: str, detail: str) -> None:
+    def place(
+        self, target: Tuple[_Para, int, int], title: str, detail: str, *, exact: bool = False
+    ) -> None:
         para, start, end = target
+        if exact and end > start:
+            # SIM-239: a fact comment covers the fact, not its whole run.
+            _split_run_at(para, start)
+            _split_run_at(para, end)
         cid = self._comment(title, detail)
         rs = etree.Element(W("commentRangeStart"))
         rs.set(_ID, str(cid))
@@ -412,6 +517,9 @@ class CommentResult:
     fallback: int = 0
     limit_hit: bool = False
     skipped: int = 0
+    # SIM-239: fact comments placed, and those whose occurrence was not found.
+    facts: int = 0
+    facts_unplaced: int = 0
 
 
 def _parser() -> etree.XMLParser:
@@ -552,6 +660,27 @@ def _add(
                          summary.detail)
             counts["fallback"] += 1
             suggestions += 1
+        # SIM-239: fact comments, after everything above, in the room left.
+        facts_placed = facts_unplaced = 0
+        if plan.facts:
+            remaining = max(
+                0, max_comments - before.comments - before.ai_comments - len(placer.comments)
+            )
+            fact_skipped = 0
+            for fact in plan.facts:
+                if remaining <= 0:
+                    fact_skipped += 1
+                    continue
+                target = _find_nth(paras, fact.text, fact.occurrence)
+                if target is None:
+                    facts_unplaced += 1
+                    continue
+                placer.place(target, fact.comment, "", exact=True)
+                facts_placed += 1
+                remaining -= 1
+            if fact_skipped:
+                limit_hit = True
+                skipped += fact_skipped
         placed = len(placer.comments)
         if limit_hit:
             logger.warning(
@@ -581,7 +710,8 @@ def _add(
         return CommentResult(docx_bytes, False, REASON_VERIFY)
     return CommentResult(
         out, True, REASON_OK, placed=placed, suggestions=suggestions,
-        placeholders=len(occurrences), limit_hit=limit_hit, skipped=skipped, **counts,
+        placeholders=len(occurrences), limit_hit=limit_hit, skipped=skipped,
+        facts=facts_placed, facts_unplaced=facts_unplaced, **counts,
     )
 
 
@@ -734,6 +864,7 @@ __all__: List[str] = [
     "CommentItem",
     "CommentPlan",
     "CommentResult",
+    "FactCommentItem",
     "MAX_COMMENTS_PER_FILE",
     "MIN_ANCHOR_CHARS",
     "StripResult",

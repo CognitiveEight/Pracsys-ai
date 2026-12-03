@@ -466,6 +466,13 @@ async def check_purge():
     H._register_run_task(ws, running)
     await asyncio.sleep(0)
 
+    # SIM-239 (and SIM-244): the module-level attribution cache holds the
+    # case's evidence passages; draft sources fill it on every drafting turn.
+    from app.rag import attribution as _attribution
+
+    _attribution._cache[ws] = (time.time(), 1, object())
+    _attribution._cache[other] = (time.time(), 1, object())
+
     await H._purge_workspace(workspace_id=ws, request_id="wd_x", user_id=OWNER)
 
     stages = [s[0] for s in ORDER if s[1] == ws]
@@ -489,6 +496,9 @@ async def check_purge():
           seen["late_emit"] is False and "case_laws" not in _features_emitted(ws))
     check("sweep drops the per-workspace dict entry",
           ws not in H._workspace_strategy_payload)
+    check("the purge drops the workspace's attribution cache entry (SIM-239)",
+          ws not in _attribution._cache and other in _attribution._cache)
+    _attribution._cache.pop(other, None)
     check("sweep drops '<ws>:'-prefixed composite keys",
           f"{ws}:{OWNER}" not in H._role_cache_by_user_workspace)
     check("sweep drops the workspace from per-workspace sets",

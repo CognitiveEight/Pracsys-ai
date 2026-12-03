@@ -109,6 +109,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SIM-244: deleting a workspace erases its cached citation evidence.** The
+  panel-citation attributor (`app/rag/attribution.py`) kept each case's
+  evidence passages in a module-level cache for up to 120 s, and an expired
+  entry was only dropped when read again. The purge's memory sweep reaches only
+  the event handler's own state, so after `workspace_deleted` the case's
+  evidence text could stay in memory indefinitely. The purge now clears it by
+  name (`forget_workspace`), and an attributor built while the case was being
+  purged, or while its evidence changed, is no longer cached. The purge also
+  clears the legacy per-workspace conversation memory
+  (`app/vectorstore/memory.py`), which held chat text and was likewise out of
+  the sweep's reach. No socket payload change.
+
 - **SIM-229: a template's "Page X of Y" footer counts the pages again.** A
   template whose page-number fields had been flattened to plain text (copied,
   unlinked, or saved through another editor) showed the same "Page 3 of 16" on

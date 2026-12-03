@@ -638,6 +638,20 @@ class WorkspacePurgeMixin:
                 attribution_error,
             )
 
+        # Legacy per-workspace conversation memory (app/vectorstore/memory.py,
+        # a module-level singleton): holds chat message text when populated.
+        try:
+            from app.vectorstore.memory import memory_manager
+
+            if memory_manager.remove_memory(workspace_id):
+                removed += 1
+        except Exception as memory_error:  # pragma: no cover - best effort
+            logger.debug(
+                "Clearing conversation memory failed (workspace={}): {}",
+                workspace_id,
+                memory_error,
+            )
+
         # Scalars pointing at this workspace: leaving them set would make the
         # reconnect re-emit path try to republish a purged workspace's panels.
         if getattr(self, "_pending_reemits", {}).pop(workspace_id, None) is not None:

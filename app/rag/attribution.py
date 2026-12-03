@@ -50,6 +50,10 @@ from app.rag.sparse import tokens
 _MIN_OVERLAP = 0.45
 _MIN_WORDS = 3
 _CACHE_TTL_SECONDS = 120.0
+#: ``workspace_id -> (built_at, evidence_version, attributor)``. The attributor
+#: holds the case's evidence passages, so the workspace purge must clear it by
+#: name (:func:`forget_workspace`): module state is outside its
+#: ``self.__dict__`` sweep (SIM-244).
 _cache: Dict[str, Tuple[float, int, "Attributor"]] = {}
 
 
@@ -169,7 +173,16 @@ async def attributor_for(workspace_id: str) -> Optional[Attributor]:
         d["document_id"]: avoid_pages(d.get("content") or "") for d in docs
     }
     attributor = Attributor(chunks, annexure_of, names, index_pages_of)
-    _cache[workspace_id] = (time.time(), version, attributor)
+    # Cache only if the evidence did not change and the case was not purged
+    # while the reads above were in flight: a build that straddles the purge
+    # must not put the erased case's passages back into memory (SIM-244).
+    from app.workspace.persistence import is_workspace_persistence_blocked
+
+    if (
+        vector_store.evidence_version(workspace_id) == version
+        and not is_workspace_persistence_blocked(workspace_id)
+    ):
+        _cache[workspace_id] = (time.time(), version, attributor)
     return attributor
 
 

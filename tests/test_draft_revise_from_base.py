@@ -230,7 +230,16 @@ async def test_clean_base_is_revised_from_the_lawyers_version(monkeypatch, fakes
     assert fakes.saved and FAKE_URL not in json.dumps(fakes.saved[-1], default=str)
 
 
+def _refusal_mode(monkeypatch):
+    """SIM-245: these tests cover the SIM-219 refusal, which is what
+    DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED=false restores."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "draft_revise_with_pending_changes_enabled", False)
+
+
 async def test_open_changes_refuse_without_a_model_call(monkeypatch, fakes):
+    _refusal_mode(monkeypatch)
     _stub_download(monkeypatch, fakes, data=_with_tracked_change(_lawyer_docx()))
     turn = await _turn(draftId="draft_fictional_1", baseVersion=3, baseDocumentUrl=FAKE_URL)
 
@@ -347,6 +356,7 @@ async def test_base64_digest_is_accepted(monkeypatch, fakes):
 
 
 async def test_backend_open_changes_flag_refuses_before_download(monkeypatch, fakes):
+    _refusal_mode(monkeypatch)
     _stub_download(monkeypatch, fakes, data=_lawyer_docx())
     turn = await _turn(**_latest_fields(version=3, url=FAKE_URL, openChanges=True))
     assert fakes.downloads == []
@@ -426,3 +436,110 @@ async def test_download_rejects_a_non_http_link():
     with pytest.raises(base_module.BaseUnreadable) as err:
         await base_module.fetch_base_docx("file:///etc/hosts", timeout_seconds=5, max_bytes=1024)
     assert err.value.reason == "bad_url"
+
+
+# ------------------------------------------------- SIM-234: AI review comments
+
+
+def _with_review_comments(data: bytes, n: int = 2) -> bytes:
+    from app.processing import docx_review_comments as C
+
+    plan = C.CommentPlan(tuple(
+        C.CommentItem("MEDIUM", f"Fictional gap {i}", "Fictional detail.") for i in range(n)))
+    res = C.add_review_comments(data, plan, mark_placeholders=False)
+    assert res.applied and res.placed == n
+    return res.docx
+
+
+def _with_lawyer_comments(data: bytes, authors, parent_of_first=False) -> bytes:
+    """Append comments by ``authors`` to comments.xml (the first optionally a
+    reply to the first AI comment, through commentsExtended)."""
+    from lxml import etree
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    w14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+    w15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        parts = {n: zf.read(n) for n in zf.namelist()}
+    root = etree.fromstring(parts["word/comments.xml"])
+    first_ai = next(root.iter(f"{{{w}}}comment"))
+    ai_para = "0A000001"
+    first_ai.findall(f"{{{w}}}p")[-1].set(f"{{{w14}}}paraId", ai_para)
+    ext = []
+    for i, author in enumerate(authors):
+        c = etree.SubElement(root, f"{{{w}}}comment")
+        c.set(f"{{{w}}}id", str(900 + i))
+        c.set(f"{{{w}}}author", author)
+        p = etree.SubElement(c, f"{{{w}}}p")
+        p.set(f"{{{w14}}}paraId", f"0B00000{i}")
+        etree.SubElement(etree.SubElement(p, f"{{{w}}}r"), f"{{{w}}}t").text = "Fictional note"
+        if i == 0 and parent_of_first:
+            ext.append(f'<w15:commentEx w15:paraId="0B00000{i}" w15:paraIdParent="{ai_para}" w15:done="0"/>')
+    parts["word/comments.xml"] = etree.tostring(root)
+    if ext:
+        parts["word/commentsExtended.xml"] = (
+            f'<w15:commentsEx xmlns:w15="{w15}">{"".join(ext)}</w15:commentsEx>').encode()
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, body in parts.items():
+            zf.writestr(name, body)
+    return out.getvalue()
+
+
+async def test_ai_comments_do_not_block_and_are_stripped(monkeypatch, fakes):  # AC-26
+    from app.processing.docx_review_state import scan_review_state
+
+    _stub_download(monkeypatch, fakes, data=_with_review_comments(_lawyer_docx()))
+    base = await base_module.load_revision_base(FAKE_URL)
+    assert base.outcome == base_module.OUTCOME_OK
+    state = scan_review_state(base.docx_bytes)
+    assert state.readable and state.ai_comments == 0 and state.comments == 0
+    assert LAWYER_SENTENCE in base.markdown
+
+
+async def test_refusal_counts_lawyer_comments_only(monkeypatch, fakes):  # AC-27
+    _refusal_mode(monkeypatch)
+    data = _with_lawyer_comments(
+        _with_review_comments(_lawyer_docx(), 3), ["Fictional Lawyer", "Fictional Colleague"])
+    _stub_download(monkeypatch, fakes, data=data)
+    turn = await _turn(draftId="draft_fictional_1", baseVersion=3, baseDocumentUrl=FAKE_URL)
+    assert turn["draftRefusal"] == {"code": "open_changes", "trackedChanges": 0, "comments": 2}
+    assert fakes.render_prompts == []
+
+
+async def test_reply_in_ai_thread_blocks(monkeypatch, fakes):  # AC-28
+    _refusal_mode(monkeypatch)
+    data = _with_lawyer_comments(
+        _with_review_comments(_lawyer_docx(), 1), ["Fictional Lawyer"], parent_of_first=True)
+    _stub_download(monkeypatch, fakes, data=data)
+    base = await base_module.load_revision_base(FAKE_URL)
+    assert base.outcome == base_module.OUTCOME_OPEN_CHANGES
+    assert base.refusal() == {"code": "open_changes", "trackedChanges": 0, "comments": 1}
+
+
+async def test_strip_failure_falls_back_to_clean(monkeypatch, fakes):  # AC-29
+    from app.core.config import settings
+    from app.processing import docx_review_comments as C
+    from app.storage import draft_files
+
+    uploads, exports = [], []
+
+    async def _clean_export(**_kw):
+        exports.append(1)
+        return "https://storage.example.invalid/drafts/clean.docx"
+
+    monkeypatch.setattr(settings, "draft_revisions_as_tracked_changes", True)
+    monkeypatch.setattr(draft_files, "draft_bucket", lambda: "bucket-fictional")
+    monkeypatch.setattr(draft_files, "upload_draft_docx", lambda ws, d: uploads.append(d) or "x")
+    monkeypatch.setattr(drafting_agent, "_export_draft_docx", _clean_export)
+    monkeypatch.setattr(C, "strip_ai_review_comments",
+                        lambda _b: C.StripResult(None, C.STRIP_FAILED))
+    _stub_download(monkeypatch, fakes, data=_with_review_comments(_lawyer_docx()))
+
+    base = await base_module.load_revision_base(FAKE_URL)
+    assert base.outcome == base_module.OUTCOME_OK and base.docx_bytes == b""
+
+    turn = await _turn(draftId="draft_fictional_1", baseVersion=3, baseDocumentUrl=FAKE_URL)
+    doc = turn["draftDocument"]
+    assert doc["downloadUrl"].endswith("clean.docx") and not doc.get("trackedChanges")
+    assert exports == [1] and uploads == []

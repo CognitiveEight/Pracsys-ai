@@ -78,7 +78,7 @@ says otherwise, `aiModel` is not used.
 | `document_reload_request` | backend → AI | Lawyer reloads one document, or it scored poorly | `requestId`, `workspaceId`, `userId`, `targetFile`, `evidenceFiles[]`, `currentState` (mandatory), `reason` | Resolve the document id from the payload, never invent one. Purge, re-read and re-run the suite. Swallow a re-send while in flight or just completed (180 s). Re-run after a failure. |
 | `workspace_stop_request` | backend → AI | Lawyer clicks Stop | `requestId`, `workspaceId`, `stoppedBy`, `receivedFeatures[]`, `pendingFeatures[]`, `stoppedAt` | **Never reply.** Bump the run epoch. Cancel the run's tasks. Drop buffered panels in memory and on disk. Ignore a stop older than newer work. Dedupe on `requestId` for 24 h. |
 | `workspace_resume_request` | backend → AI | Lawyer clicks "Finish update" | `requestId`, `workspaceId`, `userId`, `reEmitFeatures[]`, `evidenceFiles[]`, `currentState` | Emit `workspace:refresh` naming exactly `reEmitFeatures`. Then emit one panel per declared feature, in product order, and nothing else. Dedupe on `requestId` like a reload. |
-| `user_message_request` | backend → AI | Lawyer sends a chat message | `content`, `chatType`, `conversation_history[]`, `workspaceId`, `userId`, `chatId`, `timestamp`, `attachment`, `askedBy` (non-owner only), drafting fields (`actionableId`, `templateId`, `templateScope`, `templateVersion`, `templateUrl`, `draftId`, `latestVersion`, `formatLayout` or `draftOrigin.formatLayout`, …), `aiModel` | Answer with one `ai_response`. A draft from a global template reads the `templateVersion` it started from. With `latestVersion` `{version, url, expiresAt, openChanges, sha256}` (SIM-219: a 15-minute link to the latest stored .docx) the AI revises that file, never its own copy: `openChanges` true refuses with `open_changes` before any download; a missing or failing link, or a file whose SHA-256 differs from `sha256`, refuses with `base_unreadable`. The link is read once and never kept. `baseDocumentUrl` / `baseVersion` (the earlier proposed names) are still read when `latestVersion` is absent. A draft's Word file applies the chosen `formatLayout.formatting` (see "Chosen draft format" below). A `view` collaborator gets the answer but no case change. `aiModel` applies to this turn only. Chat is never cancelled by Stop. |
+| `user_message_request` | backend → AI | Lawyer sends a chat message | `content`, `chatType`, `conversation_history[]`, `workspaceId`, `userId`, `chatId`, `timestamp`, `attachment`, `askedBy` (non-owner only), drafting fields (`actionableId`, `templateId`, `templateScope`, `templateVersion`, `templateUrl`, `draftId`, `latestVersion`, `formatLayout` or `draftOrigin.formatLayout`, …), advocate fields (`advocatesOnRecord`, `advocateDirectory`, `assistingAdvocate`; SIM-237, see "Advocates on record" below), `aiModel` | Answer with one `ai_response`. A draft from a global template reads the `templateVersion` it started from. With `latestVersion` `{version, url, expiresAt, openChanges, sha256}` (SIM-219: a 15-minute link to the latest stored .docx) the AI revises that file, never its own copy: `openChanges` true refuses with `open_changes` before any download only when `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` is off (SIM-245: by default the file is read, its pending changes accepted and its comments kept); a missing or failing link, or a file whose SHA-256 differs from `sha256`, refuses with `base_unreadable`. The link is read once and never kept. `baseDocumentUrl` / `baseVersion` (the earlier proposed names) are still read when `latestVersion` is absent. A draft's Word file applies the chosen `formatLayout.formatting` (see "Chosen draft format" below). A `view` collaborator gets the answer but no case change. `aiModel` applies to this turn only. Chat is never cancelled by Stop. |
 | `probing_prompts_request` | backend → AI | Frontend polls for suggestion chips | `workspaceId`, `userId`, `chatId`, `chatType`, `actionableId`, `viewType`, last messages (optional) | Reply with `probing_prompts_response`. Logged at DEBUG. |
 | `analysis_report_feedback` | backend → AI | Lawyer rejects a Missing Information or Risk item | `workspaceId`, `userId`, `workspaceRole`, `section`, `rejectedValue`, `isRejected`, `timestamp` | Remember the rejection. Recalculate the score. Re-emit `analysis_report`. |
 | `added_missing_information` | backend → AI | Lawyer supplies missing information | `workspaceId`, `userId`, `title`, `description`, `workspaceRole`, `timestamp` | Assess relevance. If related, adjust the score and its explanation. Re-emit `analysis_report`. |
@@ -107,7 +107,7 @@ says otherwise, `aiModel` is not used.
 | `document_feature_response` | AI → backend | One panel is ready, re-sent, or released | `featureType`, `workspaceId`, `userId`, `payload`, `metadata` (cost block, `messageId`, `aiModel`) | Store the panel. Clear that panel's loader. Record the cost under `metadata.messageId`. `featureType` is one of: `document_assessments`, `workspace_metadata`, `strategy_objective`, `analysis_report`, `list_of_dates`, `applicable_laws`, `procedural_timeline`, `relevant_parties`, `case_laws`, `drafting_assistant`, `applicable_law_relevance`. |
 | `document_feature_response` (`analysis_report`, after a reject) | AI → backend | Reply to `analysis_report_feedback` | the usual report, plus `rejectionFeedback`: `scoreChange` (applied) and `items[]` of `section`, `rejectedValue` (echoed), `isValidRejection`, `scoreIncrease`, `reason` (`RejectionFeedback` in `app/socket/schemas.py`) | Pass the field through to the frontend unchanged. Show `reason` beside the score so the lawyer sees why it did or did not move. An applied reject always raises the score by its section weight (missing info 5, weakness 5, risk 3; capped at 95% while items remain), so `isValidRejection` is `true` and `scoreIncrease` is that weight; a reject of an item already removed has `isValidRejection` `false` and `scoreIncrease` 0. It is present on this emit only; never store it on the report. |
 | `workspace:refresh` | AI → backend | Before a regeneration starts (objective change, resume, …) | `workspaceId`, `featureTypes[]`, `reason`, `refreshId`, `timestamp`, `userId` | Arm one loader per listed `featureType`. Only a matching `document_feature_response` clears it. |
-| `ai_response` | AI → backend | Chat answer | `chatId`, `workspaceId`, `userId`, `content`, `metadata`, `citations[]`, `suggestionChips[]`, drafting fields (`draftStatus`, `openQuestions`, `draftDocument` incl. `draftId` / `baseVersion`, `draftRefusal`, `actionableId`) | Store and show the answer. Keep only citations whose `[n]` marker is in `content`. A citation with `type: "knowledge_base"` is a shared-shelf document: show its `title` (and `page`), never as a case annexure. Record the cost. Drafts: when `docxStatus` is `"ready"`, copy the file at `draftDocument.downloadUrl` into the backend's own private, encrypted storage at once and serve download and "Generate final draft" from that copy. The link is a short-lived hand-off (`DRAFT_DOCX_LINK_TTL_SECONDS`), not a store, and the AI's file is deleted with the workspace (SIM-202, SIM-211). When the copy fails or no file came, ask for one with `draft_file_build_request`. `draftDocument.draftId` echoes the request's `draftId`; `draftDocument.baseVersion` is the version the draft was built from. `draftDocument.trackedChanges: true` (SIM-220, additive, behind `DRAFT_REVISIONS_AS_TRACKED_CHANGES`, default off) means `downloadUrl` is the lawyer's own file with the AI's edits as Word tracked changes (author "SimplerToday AI"): store it as the new version as usual; the lawyer accepts or rejects them in the editor, and until then the next revision is refused with `open_changes`. Absent: a clean AI-built file. `draftRefusal` (SIM-219) comes instead of `draftDocument` when the AI would not revise the latest version: `code: "open_changes"` (the file has tracked changes or comments; `trackedChanges` and `comments` give the counts, absent when the refusal came from `latestVersion.openChanges` without reading the file) or `code: "base_unreadable"` (link failed or expired, or not a valid .docx). Show `content` and leave the stored versions untouched; `draftStatus` stays `ready`. |
+| `ai_response` | AI → backend | Chat answer | `chatId`, `workspaceId`, `userId`, `content`, `metadata`, `citations[]`, `suggestionChips[]`, drafting fields (`draftStatus`, `openQuestions`, `draftDocument` incl. `draftId` / `baseVersion`, `draftRefusal`, `draftReview`, `draftSources` (SIM-239), `advocatesOnRecordSelected` (SIM-237), `actionableId`) | Store and show the answer. Keep only citations whose `[n]` marker is in `content`. A citation with `type: "knowledge_base"` is a shared-shelf document: show its `title` (and `page`), never as a case annexure. Record the cost. Drafts: when `docxStatus` is `"ready"`, copy the file at `draftDocument.downloadUrl` into the backend's own private, encrypted storage at once and serve download and "Generate final draft" from that copy. The link is a short-lived hand-off (`DRAFT_DOCX_LINK_TTL_SECONDS`), not a store, and the AI's file is deleted with the workspace (SIM-202, SIM-211). When the copy fails or no file came, ask for one with `draft_file_build_request`. `draftDocument.draftId` echoes the request's `draftId`; `draftDocument.baseVersion` is the version the draft was built from. `draftDocument.trackedChanges: true` (SIM-220, additive, behind `DRAFT_REVISIONS_AS_TRACKED_CHANGES`, default off) means `downloadUrl` is the lawyer's own file with the AI's edits as Word tracked changes (author "SimplerToday AI"): store it as the new version as usual; the lawyer accepts or rejects them in the editor; a revision asked for before that accepts them first (SIM-245), or with `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` off is refused with `open_changes`. Absent: a clean AI-built file. `draftRefusal` (SIM-219) comes instead of `draftDocument` when the AI would not revise the latest version: `code: "open_changes"` (only with `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` off, SIM-245: the file has tracked changes or comments; `trackedChanges` and `comments` give the counts, absent when the refusal came from `latestVersion.openChanges` without reading the file) or `code: "base_unreadable"` (link failed or expired, or not a valid .docx). Show `content` and leave the stored versions untouched; `draftStatus` stays `ready`. `draftReview` (SIM-230, additive, optional) comes next to `draftDocument` and describes that version: `version` (= `draftDocument.version`), `status` (`complete`: free checks and the AI review ran; `partial`: free checks only, because the AI review was off, skipped, timed out, failed, was blocked or unparseable), `score` (0-100, computed in code: 100 minus 15 per high, 7 per medium, 3 per low item) and `suggestions[]`, each `{id, category, severity, title, detail, location?, applyInstruction?, source}` (`id` is `r<version>-<n>`; `source` is `check` or `ai`; `category` is one of `placeholder`, `missing_section`, `missing_field`, `citation`, `totals`, `standard_part`, `unsourced_fact` (SIM-239), `legal_requisite`, `missing_fact`, `annexure`, `consistency`, `formatting`). Apply a suggestion by sending its `applyInstruction` back as the next drafting `user_message_request` `content`; there is no new event. `applyInstruction` is absent for a `view` collaborator. Absent field: feature off (`DRAFT_REVIEW_ENABLED=false`), no `draftDocument`, a `draftRefusal` turn, or a translated / re-exported version (they get no review). The same review is re-sent on every later turn that echoes the same `draftDocument.version`. `draftReview.inDocument` (SIM-234, additive, optional, boolean): `true` only when the file behind `draftDocument.downloadUrl` carries this review as Word comments by "SimplerToday AI" (one per suggestion, one per unfilled placeholder); absent otherwise (flag off, nothing placed, or the comments could not be written, in which case the file ships without them). Pass it through and store it with the review; the frontend then shows one line, "N review suggestions are in the document — Open Editor", instead of the card. `draftRefusal.comments` counts non-AI comments only (SIM-234). `draftSources` (SIM-239, additive, optional, behind `DRAFT_SOURCES_ENABLED`, default off) comes next to `draftDocument` and lists every date and rupee amount of that version, in order: `{id, kind, text, start, end, value, status, source?}`. `id` is `f<version>-<n>`; `kind` is `date` or `amount`; `text` is `draftDocument.content[start:end]` (code-point offsets; equal to JS UTF-16 offsets for English drafts); `value` is ISO `YYYY-MM-DD` or a decimal rupee string (`"500000"`, `"1250.50"`); `status` is `found` (`source` has the `Citation` shape: `documentId`, `annexure`, `fileName`, `page`, or `sheet`/`rowStart`/`rowEnd`, or `timestamp`, and a verbatim `quote`), `provided` (the lawyer gave it in the drafting chat) or `not_found`. `[]`: the draft states none outside the excluded zones. Absent: flag off, no `draftDocument`, a `draftRefusal`, a non-English, translated or re-exported version, a case with no stored evidence, or a matching timeout/error. Pass it through and store it with the version; it is the same for a `view` collaborator and is re-sent on later turns that echo the same version. When any fact is `not_found`, `draftReview.suggestions` gains one item with the **new `category` value `unsourced_fact`** (`source: check`, `severity: medium`; counts only, never values). **SIM-238 widens the meaning of the existing `citation` category** (no shape change): behind `DRAFT_CITATION_CHECK_ENABLED` (default off) every judgment citation and statute section of the version is checked (Indian Kanoon, Vertex AI Search, the statutory register), and each problem is a `citation` item with `source: check` and severity `high` (judgment not found; section not in the act or omitted), `medium` (case name does not match the citation; repealed act; IPC/CrPC/Evidence Act superseded) or `low` (citations that could not be checked, grouped, without `applyInstruction`). Before SIM-238, `citation` was only the low-severity correspondence item. Do not filter severities per category. |
 | `probing_prompts_response` | AI → backend | Reply to `probing_prompts_request` | `workspaceId`, `userId`, `chatId`, `chatType`, `actionableId`, `viewType`, `prompts[]`, `metadata` (only when tokens were spent) | Show the chips. |
 | `applicable_law_relevance_response` | AI → backend | After the panel emit for the same request | `workspaceId`, `userId`, `law`, `requestId` | Match it to the request by `requestId`. |
 | `analysis_docx_generate_response` | AI → backend | Reply to the DOCX request | `requestId`, normalised document | Build the DOCX. |
@@ -194,9 +194,99 @@ contains any of these elements: `w:ins`, `w:del`, `w:moveFrom`, `w:moveTo`,
 `w:rPrChange`, `w:pPrChange`, `w:sectPrChange`, `w:tblPrChange`,
 `w:trPrChange`, `w:tcPrChange`, `w:tblGridChange`, `w:cellIns`, `w:cellDel`;
 
-or `word/comments.xml` contains at least one `w:comment`. **Any comment
-counts** until a file saved from ONLYOFFICE has been tested for how it marks
-resolved comments (SIM-214/SIM-215).
+or `word/comments.xml` contains at least one `w:comment` that is **not an AI
+comment** (SIM-234). An AI comment is a `w:comment` whose `w:author`, trimmed,
+equals `SimplerToday AI` exactly (case-sensitive; `w:initials` is not part of
+the rule). AI comments are the draft review the AI writes into the file; they
+never block a revision. Everything else still counts:
+
+- every other comment, including a lawyer's reply in an AI comment thread (in
+  OOXML a reply is its own `w:comment` with the lawyer's author) and a resolved
+  lawyer comment (**any non-AI comment counts**, resolved or not, until a file
+  saved from ONLYOFFICE has been tested for how it marks resolved comments,
+  SIM-214/SIM-215; see AC-43 of SIM-234);
+- every tracked-change element above, **whatever its author**: the AI's own
+  SIM-220 `w:ins`/`w:del` by `SimplerToday AI` still block. The comment rule
+  never looks at tracked-change elements.
+
+The name `SimplerToday AI` is reserved: the backend must not let an account use
+it as a display name (ONLYOFFICE writes `editorConfig.user.name` as the author).
+AI side: `AI_AUTHOR` in `app/processing/docx_review_state.py`; the same
+constant is the SIM-220 tracked-change author.
+
+#### Revising a file with pending changes (SIM-245)
+
+Since SIM-245 the "open changes" check above no longer refuses a revision on
+either side. The backend still scans every stored version and sends the result
+as `latestVersion.openChanges`, but `DraftRevisionGuardService` no longer
+throws `DRAFT_HAS_OPEN_CHANGES` (the code stays in the contract for
+compatibility). With `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` on (the
+default), the AI:
+
+1. **accepts every pending tracked change** in the parts listed above, any
+   author: `w:ins` and `w:moveTo` content kept, `w:del` and `w:moveFrom`
+   content removed, a deleted paragraph mark merges the paragraph into the
+   next, a deleted row or cell removed, and every property-change record
+   (`w:rPrChange`, `w:pPrChange` and the rest) dropped so the current
+   formatting stays (`app/processing/docx_accept_changes.py`). A file whose
+   changes cannot be accepted is refused as `base_unreadable`;
+2. revises the accepted text and writes its revision as new tracked changes
+   by `SimplerToday AI` (SIM-220), or as a clean file (SIM-219 fallbacks);
+3. **keeps every non-AI comment**, replies included, in the delivered file
+   (`app/processing/docx_lawyer_comments.py`): in place when its commented
+   text is still visible, else on that text where it still exists (exact,
+   then normalised), else on the whole first non-empty body paragraph.
+   Author, date, initials, text and threading (`commentsExtended`,
+   `commentsIds`, `commentsExtensible`) are kept. The AI's own comments are
+   still stripped first ("Removing AI review comments" below) and the new
+   review's comments are added after;
+4. ends `ai_response.content` with "N pending changes were accepted before
+   revising." (a count only; no new field).
+
+An unreadable file, an open editor (`DRAFT_EDITOR_OPEN`) and a file still
+saving (`DRAFT_FILE_SAVING`) still refuse. With the AI setting off, the AI
+refuses with `draftRefusal.code: "open_changes"` exactly as before.
+**Deploy the backend change first, then the AI.**
+
+#### Removing AI review comments (SIM-234: rewrite and clean download)
+
+One algorithm, used by the AI before it writes a tracked revision into the
+lawyer's file, and by the backend's clean download. Reference implementation:
+`strip_ai_review_comments` in `app/processing/docx_review_comments.py`.
+Fictional fixtures with hand-written expected results:
+`tests/fixtures/ai_review_comments/` (`<name>.docx` +
+`<name>.expected.json`; `build_fixtures.py` rebuilds the inputs byte for byte).
+
+1. Remove every AI comment (rule above) from `word/comments.xml`. An empty
+   `comments.xml` is kept.
+2. **Keep every lawyer reply** to a removed AI comment. A reply is a non-AI
+   comment whose `w15:commentEx` (in `word/commentsExtended.xml`, matched by
+   the `w14:paraId` of the comment's last paragraph) has `w15:paraIdParent`
+   equal to the AI comment's last-paragraph `w14:paraId`. The first such reply
+   (in `comments.xml` order) loses its `w15:paraIdParent`; later replies are
+   re-parented to the first one. When the first reply has no
+   `w:commentRangeStart` of its own, the removed AI comment's
+   `w:commentRangeStart`, `w:commentRangeEnd` and `w:commentReference` are
+   re-pointed to the reply's `w:id` instead of deleted, so it stays anchored.
+3. For every other removed AI comment, remove by `w:id` from
+   `word/document.xml`, every `word/header*.xml` / `word/footer*.xml`,
+   `word/footnotes.xml` and `word/endnotes.xml`: `w:commentRangeStart`,
+   `w:commentRangeEnd`, and the run holding `w:commentReference` (only the
+   `w:commentReference` element when that run holds anything but `w:rPr`).
+4. Remove the removed comments' entries from `word/commentsExtended.xml`
+   (`w15:commentEx` by `w15:paraId`), `word/commentsIds.xml`
+   (`w16cid:commentId` by `w16cid:paraId`) and `word/commentsExtensible.xml`
+   (`w16cex:commentExtensible` by the `w16cid:durableId` found in
+   `commentsIds.xml`), when those parts exist.
+5. **Never touch** tracked-change elements (any author), lawyer comments, or
+   any other part (copied byte for byte).
+6. Check the result: readable, no AI comment left, the same number of non-AI
+   comments and tracked changes. On any failure the backend refuses the clean
+   copy rather than serve the commented file as "clean"; the AI falls back to
+   the clean SIM-219 file.
+
+The clean download returns a copy; the stored version, the editor copy and
+`openChanges` are unchanged (like the redline view).
 
 #### Links and storage
 
@@ -319,6 +409,35 @@ this one.
   values) are counted in the `draft_format applied` log line. A turn without
   the field keeps the session's last format, stored without image links.
 
+## Advocates on record (SIM-237)
+
+Drafting turns may carry the case's advocates, so the AI fills a draft's
+advocate slots (`<Advocate Name>`, `<Enrolment No. 2>`, `<Advocate Details>`,
+`<Senior Advocate>`, `<Advocate-on-Record>`, `<Through>` …) in code. All four
+fields are additive and optional, `DRAFTING_ASSISTANT` only. Entry shape:
+`{advocateId, name?, enrolmentNumber?, barCouncilState?, designation?, mobile?,
+email?, chamberAddress?}` (snake_case also read).
+
+| Field | Direction | Meaning |
+|---|---|---|
+| `advocatesOnRecord` | backend → AI | The case's ordered list (at most 10), resolved from the owner's chamber directory, removed entries skipped. Entry 1 is the main lawyer; `<Advocate Name 2>` is entry 2. The same list for everyone on the case. Absent or `[]`: the case has no list |
+| `advocateDirectory` | backend → AI | The owner's chamber directory (at most 50), sent **only** when the case has no list. Used to ask "Which advocate(s) should appear on this draft?" once per drafting session and to read the answer |
+| `assistingAdvocate` | backend → AI | One entry: the **sender's** own linked directory entry. Fills junior slots (`Through`, `Assisted by`, `Junior Counsel`) only. Never a fallback for the main advocate |
+| `advocatesOnRecordSelected` | AI → backend, on `ai_response` | Directory `advocateId`s in the order the lawyer gave, on the turn a pick was read, and only when the sender may change the case (not a `view` collaborator). **Save it as the case list only if the case still has none; never overwrite.** The frontend need not show it |
+
+- `openQuestions` may hold one item with `id: "advocates_on_record"`; it is an
+  ordinary open question for the frontend.
+- The AI validates every value (no `<`, `>`, `{{`, `}}`; caps: name 120,
+  enrolment 60, state 60, designation 60, mobile 25, email 254, address 400)
+  and drops a bad value or entry without failing the message.
+- The AI never sends these values to a model (prompts carry tokens such as
+  `{{onrecord1.name}}`, restored in code), never logs them and never stores
+  them; the drafting session keeps only picked directory ids and one flag.
+  The backend must not log them or store them with chat messages either.
+- Only placeholders are filled. Text a lawyer typed is never replaced, and
+  earlier versions are never refreshed after a directory edit.
+- `ADVOCATE_PROFILE_FILL_ENABLED=false` makes the AI ignore all four fields.
+
 ## Rules both sides must follow
 
 1. **Fresh signature on every connect.** Headers are never reused. Clocks stay
@@ -357,16 +476,44 @@ this one.
 9. **Resume emits only what it declared.** No extra panel types.
 10. **No personal data in logs.** Neither side logs payloads, names or
     signatures. The AI service logs event names, keys and counts.
-11. **Open changes block a revision (SIM-219).** Both sides use one list. A
+11. **Open changes (SIM-219; no longer a refusal since SIM-245).** Both sides use one list. A
     draft .docx has open changes when `word/document.xml`, any
     `word/header*.xml` / `word/footer*.xml`, `word/footnotes.xml` or
     `word/endnotes.xml` contains `w:ins`, `w:del`, `w:moveFrom`, `w:moveTo`,
     `w:rPrChange`, `w:pPrChange`, `w:sectPrChange`, `w:tblPrChange`,
     `w:trPrChange`, `w:tcPrChange`, `w:tblGridChange`, `w:cellIns` or
-    `w:cellDel`, or when `word/comments.xml` has any `w:comment`. Every
-    comment counts, resolved or not, until ONLYOFFICE's marking of resolved
-    comments is tested (SIM-214/SIM-215). AI side:
-    `app/processing/docx_review_state.py`.
+    `w:cellDel` (any author), or when `word/comments.xml` has any `w:comment`
+    whose `w:author` is not exactly `SimplerToday AI` (SIM-234: the AI's own
+    review comments never block). Every non-AI comment counts, resolved or
+    not, until ONLYOFFICE's marking of resolved comments is tested
+    (SIM-214/SIM-215). AI side: `app/processing/docx_review_state.py`.
+    Since SIM-245 the list decides what the AI accepts and keeps before a
+    revision, not whether it refuses ("Revising a file with pending
+    changes" above); the backend no longer refuses on it.
+12. **AI review comments (SIM-234).** With `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED`
+    on, the draft file carries the review as Word comments by
+    `SimplerToday AI`. The backend reserves that display name, applies rule 11
+    in `scanOpenChanges`, offers a clean download built with "Removing AI
+    review comments" above, and passes `draftReview.inDocument` through. **All
+    four must be live in an environment before the flag is turned on there**;
+    otherwise every revision of an AI draft is refused as open changes.
+13. **Advocates on record (SIM-237).** The backend saves
+    `advocatesOnRecordSelected` only when the case has no list, and sends
+    `advocateDirectory` only when it has none. Advocate values are personal
+    data: encrypted at rest on the backend, never logged by either side.
+14. **Draft sources (SIM-239).** Before `DRAFT_SOURCES_ENABLED` is turned on
+    in an environment, the backend's review sanitiser
+    (`draft-review.util.ts`) accepts the `unsourced_fact` category and
+    `draftSources` is passed through. The sources carry file names and quotes
+    from the case documents: store them with the version record, as for
+    `citations`.
+15. **Draft citation check (SIM-238).** Before `DRAFT_CITATION_CHECK_ENABLED`
+    is turned on in an environment, the backend's review sanitiser
+    (`draft-review.util.ts`) must accept `citation` items of every severity
+    (they were only `low` before) and an item without `applyInstruction`.
+    No new field or category. Only the citation string (reporter, year,
+    volume, court, page) is sent to Indian Kanoon and Vertex AI Search, never
+    a case name.
 
 ## Changing this contract
 
@@ -398,6 +545,31 @@ this one.
   backend should confirm `draftRefusal` (`open_changes` / `base_unreadable`)
   is how it wants the AI's refusal, and the type of `openChanges` (the AI
   accepts a bool, a count or a list).
+- SIM-230: does the backend store `draftReview` with the version record, or
+  treat it as transient UI data? How does the frontend mark an applied
+  suggestion (by `id`) and stop a double click (the chat path has no
+  `requestId`, so two clicks are two revisions)?
+- SIM-234: confirm live, in staging then production and before
+  `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED` is set there: (1) `scanOpenChanges`
+  exempts only `w:comment` with author exactly `SimplerToday AI`, tracked-change
+  regex unchanged; (2) the display name `SimplerToday AI` is reserved;
+  (3) the clean download uses "Removing AI review comments" and passes the
+  fixtures in `tests/fixtures/ai_review_comments/`; (4)
+  `src/chat/utils/draft-review.util.ts` passes `inDocument` (boolean only)
+  through; (5) this document matches the backend's copy. Also open: how
+  ONLYOFFICE marks a resolved comment (`w15:done`), recorded here once tested.
+- SIM-237: the backend needs a chamber entity, an encrypted advocate
+  directory, the workspace `advocatesOnRecord` list and the three fields on
+  `sendMessage` (linked tickets). Until then the fields are absent and drafts
+  behave as before. The `askedBy` doc comment in the backend is stale.
+- SIM-239: does `draft-review.util.ts` validate `category` values (it must
+  accept `unsourced_fact`)? Will the backend pass `draftSources` through and
+  store it with the version record? Frontend: are `text` plus `start`/`end`
+  enough to place a marker in the rendered view, and how is a `not_found`
+  fact shown?
+- SIM-238: does `draft-review.util.ts` constrain severity per category, or
+  drop an item without `applyInstruction`? Either would hide the new
+  `citation` items.
 - SIM-229 (`draft_compare_*`): the backend should confirm the largest
   .docx and inline text per side (defaults 25 MB / 500,000 characters), its
   Socket.IO `maxHttpBufferSize` (the AI refuses an answer over 900,000 bytes
@@ -419,5 +591,11 @@ this one.
 | 2026-11-17 | Drafting: `user_message_request` gains `draftId`, `baseVersion`, `baseDocumentUrl`; `ai_response` gains `draftDocument.draftId`, `draftDocument.baseVersion` and `draftRefusal` (additive, proposed) | SIM-219 |
 | 2026-11-17 | Drafting: `ai_response` gains `draftDocument.trackedChanges` (additive, optional; behind a setting, default off) | SIM-220 |
 | 2026-11-19 | Aligned with the backend's contract: `draft_file_build_request` / `draft_file_build_response` replace the `draft_docx_build_*` names (`purpose`, `formatLayout`; reply `status: ok | error`, `errorCode`; no `version`, `title`, `docxStatus`); `user_message_request.latestVersion` replaces `baseDocumentUrl` / `baseVersion` (still read without it) | SIM-216, SIM-219 |
+| 2026-11-30 | Drafting: `ai_response` gains optional `draftReview` (readiness score and suggestions; additive). Apply = send `applyInstruction` back as the next message | SIM-230 |
+| 2026-12-03 | Drafting: `draftReview.inDocument` (additive); the review as Word comments by `SimplerToday AI` (behind a flag, default off); open-changes check exempts AI comments only (tracked changes still count, any author); new "Removing AI review comments" algorithm for the clean download; `draftRefusal.comments` counts non-AI comments | SIM-234 |
+| 2026-12-03 | Drafting: `user_message_request` gains `advocatesOnRecord`, `advocateDirectory`, `assistingAdvocate`; `ai_response` gains `advocatesOnRecordSelected` (all additive, optional); save the pick only when the case has no list | SIM-237 |
+| 2026-12-03 | Drafting: `ai_response.draftSources` (additive, behind a flag, default off): the source of each date and amount of the draft; new `draftReview` category `unsourced_fact` (widens the enum) | SIM-239 |
+| 2026-12-03 | Drafting: the `draftReview` `citation` category widens (no shape change): judgment and section verification items of high, medium and low severity (behind a flag, default off) | SIM-238 |
 | 2026-11-30 | New `draft_compare_request` / `draft_compare_response`: compare two saved draft versions side by side, with an optional AI summary (additive, proposed) | SIM-229 |
 | 2026-11-17 | AI applies the existing `formatLayout` (also read from `draftOrigin.formatLayout`) to the draft's Word file; letterhead images must be fresh https PNG/JPEG links | SIM-217 |
+| 2026-12-03 | Open tracked changes or comments no longer refuse a revision: the AI accepts the pending changes, keeps every lawyer comment and states the count in `content` (`DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`, default on); the backend stops sending `DRAFT_HAS_OPEN_CHANGES` (code kept). No payload shape change. Backend deploys first | SIM-245 |

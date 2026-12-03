@@ -5,7 +5,8 @@ is intentionally a single async function so the rest of the pipeline keeps
 consuming the same ``[{"title", "url", "snippet"}, ...]`` shape.
 """
 
-from typing import Any, Dict, List, Optional
+import asyncio
+from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -55,18 +56,23 @@ def _get_retriever() -> Optional[Any]:
     return _retriever
 
 
-async def search_indiankanoon(query: str) -> List[Dict[str, str]]:
-    """Search Vertex AI Search and return Indian-Kanoon-shaped rows.
+def is_configured() -> bool:
+    """Whether Vertex AI Search is configured at all (SIM-238).
 
-    Drop-in replacement for the legacy ``_search_google_cse_for_indiankanoon``
-    helper: same input contract (single query string), same output shape
-    (list of ``{title, url, snippet}`` dicts, capped at 8).
+    Unconfigured is a deliberate deployment choice, not an outage: a caller
+    may then conclude "not found" from the other sources alone. Configured but
+    unusable (package missing, init failed) is a failure.
     """
+    return bool(settings.gcp_project_id and settings.vertex_search_data_store_id)
+
+
+async def _search(query: str) -> Tuple[List[Dict[str, str]], bool, Optional[BaseException]]:
+    """The shared body: ``(rows, answered, error)``. Logs nothing."""
     if not query.strip():
-        return []
+        return [], False, None
     retriever = _get_retriever()
     if retriever is None:
-        return []
+        return [], False, None
 
     # Belt-and-braces site filter: harmless on a Kanoon-only website data
     # store, useful on a blended store, and keeps query semantics aligned
@@ -77,9 +83,10 @@ async def search_indiankanoon(query: str) -> List[Dict[str, str]]:
     record_search_queries(1)
     try:
         docs = await retriever.ainvoke(constrained)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
-        logger.warning("Applicable laws: Vertex AI Search failed: {}", e)
-        return []
+        return [], False, e
 
     out: List[Dict[str, str]] = []
     for doc in docs or []:
@@ -99,6 +106,38 @@ async def search_indiankanoon(query: str) -> List[Dict[str, str]]:
         out.append({"title": title, "url": link, "snippet": snippet})
         if len(out) >= settings.vertex_search_max_documents:
             break
+    return out, True, None
+
+
+async def search_indiankanoon_checked(query: str) -> Tuple[List[Dict[str, str]], bool]:
+    """Vertex AI Search over Indian Kanoon: ``(rows, answered)`` (SIM-238).
+
+    ``answered`` is False when Vertex is unconfigured or unusable, or the
+    query failed, so a failure is never read as "no such judgment". Only
+    ``indiankanoon.org`` rows are returned. Logs at most a DEBUG line with the
+    error type; never the query, titles or URLs.
+    """
+    rows, ok, error = await _search(query)
+    if error is not None:
+        logger.debug("Vertex AI Search (checked) failed: {}", type(error).__name__)
+    return rows, ok
+
+
+async def search_indiankanoon(query: str) -> List[Dict[str, str]]:
+    """Search Vertex AI Search and return Indian-Kanoon-shaped rows.
+
+    Drop-in replacement for the legacy ``_search_google_cse_for_indiankanoon``
+    helper: same input contract (single query string), same output shape
+    (list of ``{title, url, snippet}`` dicts, capped at 8).
+    """
+    if not query.strip():
+        return []
+    if _get_retriever() is None:
+        return []
+    out, ok, error = await _search(query)
+    if error is not None:
+        logger.warning("Applicable laws: Vertex AI Search failed: {}", error)
+        return []
 
     if out:
         preview = [

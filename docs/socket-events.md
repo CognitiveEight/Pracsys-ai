@@ -98,7 +98,7 @@ running totals `totalInputTokens` … `totalServicePrice` (same names with a
 
 | Event | Payload (source) | Idempotency | Handler | Notes |
 |---|---|---|---|---|
-| `user_message_request` | `content: str`, `chat_type: str`, `timestamp: str`, `conversation_history: [{role: "USER" \| "AI", content: str}]`, `workspaceId?`, `userId?`, `chatId?: str`, `attachment?: {url: str, fileName?: str, mimeType?: str}`, `askedBy?: {userId: str, name?: str}`, `actionableId?`, `source?`, `suggestedDraftId?`, `suggestionTitle?`, `suggestionDescription?`, `templateId?`, `templateUrl?`, `templateOriginalName?`, `templateMimeType?`, `draftMode?: str`, `formatLayout?: any`, `draftId?: str`, `baseVersion?: int`, `baseDocumentUrl?: str` (SIM-219), `draftOrigin?: any` (only `draftOrigin.formatLayout` is read; SIM-217) (`UserMessageRequestPayload`; aliases accepted) | none | `on_user_message_request`, `handlers/chat.py` | Replies with `ai_response`. Fenced, never cancelled by a stop. `askedBy` present only for a non-owner |
+| `user_message_request` | `content: str`, `chat_type: str`, `timestamp: str`, `conversation_history: [{role: "USER" \| "AI", content: str}]`, `workspaceId?`, `userId?`, `chatId?: str`, `attachment?: {url: str, fileName?: str, mimeType?: str}`, `askedBy?: {userId: str, name?: str}`, `actionableId?`, `source?`, `suggestedDraftId?`, `suggestionTitle?`, `suggestionDescription?`, `templateId?`, `templateUrl?`, `templateOriginalName?`, `templateMimeType?`, `draftMode?: str`, `formatLayout?: any`, `draftId?: str`, `baseVersion?: int`, `baseDocumentUrl?: str` (SIM-219), `draftOrigin?: any` (only `draftOrigin.formatLayout` is read; SIM-217), `advocatesOnRecord?: [Advocate]`, `advocateDirectory?: [Advocate]`, `assistingAdvocate?: Advocate` (SIM-237; `AdvocatePayload`) (`UserMessageRequestPayload`; aliases accepted) | none | `on_user_message_request`, `handlers/chat.py` | Replies with `ai_response`. Fenced, never cancelled by a stop. `askedBy` present only for a non-owner |
 | `probing_prompts_request` | reads `workspaceId`, `userId`, `chatId`, `chatType`, `viewType`, `actionableId`, `maxPrompts`, `timestamp`, `lastUserMessage`, `lastAiResponse`, `conversationHistory` (snake_case aliases accepted) | none; responses throttled per workspace | `on_probing_prompts_request`, `handlers/chat.py` | Polled by the frontend; logs at DEBUG. No Pydantic model |
 
 ### Panel feedback and edits
@@ -149,7 +149,7 @@ delivery and never raises.
 |---|---|---|---|
 | `document_feature_response` | `featureType: str`, `workspaceId: str`, `userId: str`, `payload: object`, `metadata: Usage metadata` (envelope built in `_emit_document_feature`, `handlers/chat.py`) | `_emit_document_feature` and a few direct emits in `workspace_events.py`, `document_reload.py`, `run_control.py`, `objective_change.py` | The only event that clears a panel loader. Undelivered envelopes are buffered per `(workspaceId, featureType)` and re-sent on reconnect. Ingestion failure sends `{featureType: "document_assessments", workspaceId, userId, error: str, metadata}` |
 | `workspace:refresh` | `workspaceId: str`, `featureTypes: [str]`, `reason: str`, `refreshId: str`, `timestamp: str`, `userId?: str` (`_emit_workspace_refresh`, `handlers/objective_change.py`) | `_emit_workspace_refresh` | Arms one frontend loader per `featureTypes` entry. Each one needs a terminal `document_feature_response` |
-| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
+| `ai_response` | `chatId: str`, `workspaceId: str`, `userId: str`, `content: str`, `metadata?: Usage metadata`, `suggestionChips?: [str]`, `citations?: [Citation]`, `actionableId?`, `chat_type?: str`, `isDraft?: bool`, `draftStatus?: str`, `openQuestions?: [{id: str, label: str}]`, `draftDocument?: DraftDocument`, `draftRefusal?: {code: "open_changes" \| "base_unreadable", trackedChanges?: int, comments?: int}` (SIM-219), `draftReview?: DraftReview` (SIM-230; `inDocument?: bool`, SIM-234), `draftSources?: [DraftFactSource]` (SIM-239), `advocatesOnRecordSelected?: [str]` (SIM-237) (`AIResponsePayload`) | `SocketClient.emit_ai_response`, from `handlers/chat.py` | Last payload kept in `_pending_ai_response` and re-sent after a reconnect |
 | `probing_prompts_response` | `workspaceId`, `userId`, `actionableId`, `chatId`, `chatType`, `viewType` (echoed), `prompts: [str]`, `timestamp?` (echoed), `metadata?: Usage metadata` (built in `_handle_probing_prompts_request`, `handlers/chat.py`) | `handlers/chat.py` | Throttled per workspace (`PROBING_THROTTLE_SECONDS`) |
 | `applicable_law_relevance_response` | `workspaceId: str`, `userId: str`, `law: object`, `requestId?: str` (`handlers/law_relevance.py`) | `handlers/law_relevance.py` | Sent after a `document_feature_response` with `featureType: "applicable_law_relevance"` carrying the same body |
 | `case_law_document_response` | `workspaceId: str`, `userId: str`, `accepted: bool`, `requestId?: str`, `caseLaw?: {citation?, court?, summary?, referenceUrl?, referenceName?: str, relevance: "High" \| "Medium" \| "Low"}`, `rejectionReason?: str` (`CaseLawDocumentResponse`) | `handlers/case_laws.py` | Echoes `requestId` |
@@ -194,8 +194,82 @@ as Word tracked changes (author "SimplerToday AI") and `trackedChanges` is
 `true`. Absent: a clean AI-built file, as before (setting off, a technical
 fallback, or a revision that rewrote most of the draft; in that last case
 `content` ends with one sentence saying so). `draftDocument.content` is the
-revised Markdown either way. The AI's tracked changes count as open changes,
-so the next revision is refused until the lawyer settles them.
+revised Markdown either way. The AI's tracked changes count as open changes;
+since SIM-245 the next revision accepts them first (with
+`DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` off it is refused until the lawyer
+settles them).
+
+SIM-245 changes no field. With `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED` on
+(default) `draftRefusal.code: "open_changes"` is no longer sent: a base with
+pending tracked changes or comments is revised after its changes are accepted,
+the lawyer's comments are kept in the delivered file, and `content` ends with
+"N pending changes were accepted before revising." `latestVersion.openChanges`
+is still read but no longer refuses.
+
+SIM-230 adds `ai_response.draftReview?` (additive, `DraftReview` in
+`app/socket/schemas.py`): `{version, status: "complete" | "partial",
+score: 0-100, suggestions: [{id, category, severity: "high" | "medium" |
+"low", title, detail, location?, applyInstruction?, source: "check" |
+"ai"}]}`, the review of the `draftDocument` version on the same reply. It
+is built at the end of `DraftingAgent._render_and_attach`
+(`app/langgraph/draft_review.py`): free checks plus one routed model call
+(`task="draft_review"`) run alongside the Word export and bounded by
+`DRAFT_REVIEW_TIMEOUT_SECONDS`; any failure gives `status: "partial"` with
+the free checks only. Stored in the drafting session as
+`last_draft_review` and re-sent with every later reply that carries the same
+`draftDocument.version`. Absent on a `draftRefusal`, a translated or
+re-exported version, and with `DRAFT_REVIEW_ENABLED=false`. A `view`
+collaborator gets it without `applyInstruction`. Apply = the frontend sends
+`applyInstruction` as the next `user_message_request.content`; no new event.
+
+SIM-234 adds `draftReview.inDocument?: bool` (additive). It is `true` only
+when the Word file behind `draftDocument.downloadUrl` carries this review as
+comments by "SimplerToday AI" (one per suggestion, one per unfilled
+placeholder; written by `app/processing/docx_review_comments.py` behind
+`DRAFT_REVIEW_DOCX_COMMENTS_ENABLED`, default false); absent otherwise. It is
+stored and echoed with the review and kept for a `view` collaborator. The
+frontend shows a one-line "N review suggestions are in the document — Open
+Editor" instead of the card when it is true; the backend must pass it through
+its review sanitiser. Meaning change: `draftRefusal.comments` counts non-AI
+comments only, because the AI's own review comments are not open review state
+(the "open changes" rule in `docs/contracts/backend-ai-socket-events.md`).
+
+SIM-239 adds `ai_response.draftSources?` (additive, `DraftFactSource` in
+`app/socket/schemas.py`, behind `DRAFT_SOURCES_ENABLED`, default false):
+`{id: "f<version>-<n>", kind: "date" | "amount", text, start, end, value,
+status: "found" | "provided" | "not_found", source?: Citation}`, one per
+date/amount occurrence of `draftDocument.content`, matched in code by
+`app/rag/draft_sources.py` (no model call). Present only next to
+`draftDocument`; absent on a refusal, a non-English, translated or
+re-exported version, without stored evidence, on a timeout or error; `[]`
+when there are none. Echoed with the same version like `draftReview`; the
+same for a `view` collaborator. It also adds the `draftReview` category
+`unsourced_fact` (one count-only medium item when any fact is `not_found`).
+
+SIM-238 changes no shape: behind `DRAFT_CITATION_CHECK_ENABLED` (default
+false), `draftReview.suggestions[]` gains `citation` items (`source:
+"check"`) for judgment citations not found (high), case names that do not
+match (medium), sections not in the act or omitted (high), repealed acts and
+superseded codes (medium), and one grouped low item, without
+`applyInstruction`, for citations that could not be checked
+(`app/langgraph/draft_citation_check.py`). Before, `citation` was only the
+low-severity correspondence item.
+
+SIM-237 adds three optional `user_message_request` fields and one
+`ai_response` field (additive; `ADVOCATE_PROFILE_FILL_ENABLED`, default true).
+`Advocate` (`AdvocatePayload` in `app/socket/schemas.py`) is
+`{advocateId, name?, enrolmentNumber?, barCouncilState?, designation?,
+mobile?, email?, chamberAddress?}`; a malformed entry is dropped, never a
+validation error. `advocatesOnRecord` is the case's ordered list (entry 1 is
+the main lawyer); `advocateDirectory` comes only when there is no list and
+drives one "Which advocate(s)…" open question per drafting session (`id:
+"advocates_on_record"`); `assistingAdvocate` is the sender's own entry and
+fills junior slots only. `advocatesOnRecordSelected` carries the directory
+ids picked in chat, only when the sender may change the case; the backend
+saves it only when the case has no list. The fill is deterministic
+(`app/processing/advocate_fill.py`); values reach no model, log or store.
+Full rules: "Advocates on record" in
+`docs/contracts/backend-ai-socket-events.md`.
 
 ## Not fully typed
 

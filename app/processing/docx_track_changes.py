@@ -44,6 +44,7 @@ from typing import Dict, List, Optional, Tuple
 
 from lxml import etree
 
+from app.processing.docx_review_state import AI_AUTHOR
 from app.processing._md_diff import (  # noqa: F401  (shared with draft_compare, SIM-229)
     _PAIR_CELLS_CAP,
     _PAIR_SIMILARITY,
@@ -70,7 +71,8 @@ _MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fal
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 DOCUMENT_PART = "word/document.xml"
 
-DEFAULT_AUTHOR = "SimplerToday AI"
+# The shared contract name (SIM-234): the same author on AI comments.
+DEFAULT_AUTHOR = AI_AUTHOR
 DEFAULT_MAX_CHANGED_RATIO = 0.4
 # Below this share of B blocks found in the file, the walk and the Markdown
 # do not describe the same document.

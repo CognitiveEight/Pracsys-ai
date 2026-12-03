@@ -516,7 +516,8 @@ def test_written_file_is_refused_as_the_next_revision_base():
     base = _rendered()
     res = _apply(base, docx_to_draft_markdown(base).replace("fifteen", "thirty"))
     assert res is not None
-    inspected = _inspect(res.docx)
+    # SIM-245: with DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED off.
+    inspected = _inspect(res.docx, accept_pending=False)
     assert inspected.outcome == OUTCOME_OPEN_CHANGES
     assert inspected.refusal() == {"code": OUTCOME_OPEN_CHANGES, "trackedChanges": 2, "comments": 0}
     assert inspected.docx_bytes == b""  # a refused base is not kept

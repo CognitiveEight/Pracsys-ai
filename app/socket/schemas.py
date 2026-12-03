@@ -958,6 +958,62 @@ class LatestDraftVersion(BaseModel):
         return False
 
 
+class AdvocatePayload(BaseModel):
+    """SIM-237: one advocate from the firm's advocate directory.
+
+    Rides on ``user_message_request`` (``DRAFTING_ASSISTANT`` only) as an
+    entry of ``advocatesOnRecord`` / ``advocateDirectory`` or as
+    ``assistingAdvocate``. Personal data: never logged, never stored by the AI
+    service outside the draft. Values are read loosely (a number becomes a
+    string, anything else is dropped); the drafting agent validates and caps
+    them again (``app.processing.advocate_fill.context_from_request``).
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    advocateId: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("advocateId", "advocate_id")
+    )
+    name: Optional[str] = None
+    enrolmentNumber: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "enrolmentNumber", "enrollmentNumber", "enrolment_number", "enrollment_number"
+        ),
+    )
+    barCouncilState: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("barCouncilState", "bar_council_state")
+    )
+    designation: Optional[str] = None
+    mobile: Optional[str] = None
+    email: Optional[str] = None
+    chamberAddress: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("chamberAddress", "chamber_address")
+    )
+
+    @field_validator(
+        "advocateId", "name", "enrolmentNumber", "barCouncilState", "designation",
+        "mobile", "email", "chamberAddress", mode="before",
+    )
+    @classmethod
+    def _loose_str(cls, value: Any) -> Any:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return str(value)
+        return value if isinstance(value, str) else None
+
+
+def _advocate_entries(value: Any) -> Any:
+    """A list of advocate objects; anything else (or a bad entry) is dropped,
+    so one malformed entry never fails the whole user_message_request."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [v for v in value if isinstance(v, (dict, AdvocatePayload))]
+
+
 class UserMessageRequestPayload(BaseModel):
     """
     Schema for user_message_request event (Server → AI_Maverick).
@@ -1076,6 +1132,33 @@ class UserMessageRequestPayload(BaseModel):
         default=None,
         validation_alias=AliasChoices("draftOrigin", "draft_origin"),
     )
+    # SIM-237 (additive, DRAFTING_ASSISTANT only): the case's ordered advocates
+    # on record (entry 1 is the main lawyer; same list for every asker), the
+    # owner's firm directory (sent only while the case has no list), and the
+    # sender's own linked directory entry (junior slots only). Personal data:
+    # never logged or copied into case_context.
+    advocatesOnRecord: Optional[List[AdvocatePayload]] = Field(
+        default=None,
+        validation_alias=AliasChoices("advocatesOnRecord", "advocates_on_record"),
+    )
+    advocateDirectory: Optional[List[AdvocatePayload]] = Field(
+        default=None,
+        validation_alias=AliasChoices("advocateDirectory", "advocate_directory"),
+    )
+    assistingAdvocate: Optional[AdvocatePayload] = Field(
+        default=None,
+        validation_alias=AliasChoices("assistingAdvocate", "assisting_advocate"),
+    )
+
+    @field_validator("advocatesOnRecord", "advocateDirectory", mode="before")
+    @classmethod
+    def _advocate_lists(cls, value: Any) -> Any:
+        return _advocate_entries(value)
+
+    @field_validator("assistingAdvocate", mode="before")
+    @classmethod
+    def _assisting_advocate(cls, value: Any) -> Any:
+        return value if isinstance(value, (dict, AdvocatePayload)) else None
 
 
 # ============================================================================
@@ -1411,6 +1494,58 @@ class DraftRefusal(BaseModel):
     comments: Optional[int] = None
 
 
+class DraftReviewSuggestion(BaseModel):
+    """SIM-230: one item of ``draftReview``: something still needed in the draft.
+
+    ``applyInstruction`` is sent back by the frontend as the next chat
+    message; the existing revision path applies it. Absent for a ``view``
+    collaborator. ``source`` is ``check`` (free check) or ``ai``.
+
+    SIM-238 widens ``citation`` (no shape change): besides the low
+    correspondence item, it carries the citation check's items (judgment not
+    found or misnamed, section not in the act, repealed or superseded act;
+    high, medium or low; the grouped "could not be checked" item has no
+    ``applyInstruction``).
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str
+    category: Literal[
+        "placeholder", "missing_section", "missing_field", "citation", "totals",
+        "standard_part", "legal_requisite", "missing_fact", "annexure",
+        "consistency", "formatting", "unsourced_fact",
+    ]
+    severity: Literal["high", "medium", "low"]
+    title: str = Field(..., max_length=120)
+    detail: str = Field(..., max_length=600)
+    location: Optional[str] = Field(default=None, max_length=120)
+    applyInstruction: Optional[str] = Field(default=None, max_length=400)
+    source: Literal["check", "ai"]
+
+
+class DraftReview(BaseModel):
+    """SIM-230 (additive): review of the draft version on ``draftDocument``.
+
+    ``status`` is ``complete`` when the AI review ran, ``partial`` when only
+    the free checks did. ``score`` (0-100) is computed in code from the
+    suggestions: 100 minus 15 per high, 7 per medium, 3 per low item.
+
+    ``inDocument`` (SIM-234, additive): ``true`` only when the Word file
+    behind ``draftDocument.downloadUrl`` carries these suggestions as
+    comments by "SimplerToday AI"; absent otherwise. The frontend then shows
+    a one-line pointer to the editor instead of the card.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: int
+    status: Literal["complete", "partial"]
+    score: int = Field(..., ge=0, le=100)
+    suggestions: List[DraftReviewSuggestion] = Field(default_factory=list)
+    inDocument: Optional[bool] = None
+
+
 class Citation(BaseModel):
     """
     One source behind a chat answer, matching an inline ``[index]`` marker.
@@ -1454,6 +1589,30 @@ class Citation(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
 
+class DraftFactSource(BaseModel):
+    """SIM-239 (additive): one date or amount occurrence of ``draftDocument``.
+
+    ``text`` is ``draftDocument.content[start:end]`` (offsets in Unicode code
+    points; equal to JS UTF-16 offsets for English drafts). ``value`` is the
+    normalised fact: ISO ``YYYY-MM-DD``, or a decimal rupee string
+    (``"500000"``, ``"1250.50"``). ``status``: ``found`` (``source`` names the
+    case document, page or sheet/row or audio timestamp, and a verbatim
+    quote), ``provided`` (the lawyer gave it in the drafting chat) or
+    ``not_found``. Matched in code; no model call.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str
+    kind: Literal["date", "amount"]
+    text: str = Field(..., max_length=80)
+    start: int = Field(..., ge=0)
+    end: int = Field(..., ge=0)
+    value: str
+    status: Literal["found", "provided", "not_found"]
+    source: Optional[Citation] = None
+
+
 class AIResponsePayload(BaseModel):
     """
     Schema for ai_response event (AI_Maverick → Server).
@@ -1492,6 +1651,19 @@ class AIResponsePayload(BaseModel):
     draftDocument: Optional[DraftDocumentPayload] = None
     # SIM-219: present instead of draftDocument when a revision was refused.
     draftRefusal: Optional[DraftRefusal] = None
+    # SIM-230 (additive): review of draftDocument's version. Absent when the
+    # feature is off, without draftDocument, and on a draftRefusal turn.
+    draftReview: Optional[DraftReview] = None
+    # SIM-239 (additive): one entry per date/amount occurrence of
+    # draftDocument's version. Absent when the feature is off, without
+    # draftDocument, on a draftRefusal, for a non-English draft, without
+    # stored evidence, on a timeout or error; [] when the draft states none.
+    draftSources: Optional[List[DraftFactSource]] = None
+    # SIM-237 (additive): the directory ids the lawyer picked in chat for
+    # "Which advocate(s) should appear on this draft?", in the order given.
+    # Only on the turn the pick was mapped, and only when the asker may edit
+    # the case. The backend saves it as the case's list only if none is set.
+    advocatesOnRecordSelected: Optional[List[str]] = None
 
     class Config:
         populate_by_name = True

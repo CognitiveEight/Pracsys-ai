@@ -5,7 +5,6 @@ Feature mixin extracted from events.py — methods moved verbatim.
 
 import asyncio
 import json
-import re
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -13,6 +12,7 @@ from loguru import logger
 from app.ai.usage import current_usage, meter_usage
 from app.processing.document_processor import document_processor
 from app.search.case_law_finder import (
+    citation_in_text,
     fetch_judgment_text,
     find_case_law_sources,
 )
@@ -38,18 +38,8 @@ from app.core.roles import DEFAULT_WORKSPACE_ROLE
 from app.utils.redact import chars, validation_fields
 
 
-def _citation_in_text(citation: str, judgment_text: str) -> Optional[bool]:
-    """Whether a reporter citation such as "(2014) 9 SCC 129" appears in the
-    judgment text, compared on its year, volume, reporter and page. None when
-    there is no citation to check."""
-    # Reporters are printed with or without dots ("SCC" / "S.C.C."): compare
-    # without them.
-    parts = re.findall(r"[A-Za-z]+|\d+", (citation or "").replace(".", ""))
-    if len(parts) < 3:
-        return None
-    haystack = re.sub(r"\s+", " ", (judgment_text or "").replace(".", "")).lower()
-    pattern = r"\W*".join(re.escape(p.lower()) for p in parts)
-    return bool(re.search(pattern, haystack))
+# Moved to app.search.case_law_finder (SIM-238); behaviour unchanged.
+_citation_in_text = citation_in_text
 
 
 class CaseLawsMixin:

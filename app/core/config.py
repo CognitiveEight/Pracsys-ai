@@ -429,11 +429,59 @@ class Settings(BaseSettings):
     draft_compare_summary_max_chars: int = 60_000
     draft_compare_summary_timeout_seconds: int = 60
     # SIM-220: return a revision as the lawyer's own file with the AI's edits
-    # written as Word tracked changes (author "SimplerToday AI"). Off: the
+    # written as Word tracked changes (author "SimplerToday AI", the shared
+    # contract name AI_AUTHOR in docx_review_state; SIM-234). Off: the
     # SIM-219 clean rebuild. A revision that changes more than the ratio of
     # the base's blocks (changed or removed / all) comes as a clean file.
     draft_revisions_as_tracked_changes: bool = False
     draft_tracked_changes_max_changed_ratio: float = 0.4
+    # SIM-245: a revision of a draft whose latest version has pending tracked
+    # changes or lawyer comments no longer refuses. The changes are accepted
+    # first, every non-AI comment (replies included) is kept in the delivered
+    # file, and the reply says how many changes were accepted. False restores
+    # the SIM-219 `open_changes` refusal. Deploy the backend guard change
+    # (no DRAFT_HAS_OPEN_CHANGES) first, then this.
+    draft_revise_with_pending_changes_enabled: bool = True
+    # SIM-230: a review after every delivered draft (free checks plus one
+    # routed model call, task "draft_review") returned as ai_response.draftReview.
+    # ENABLED=false removes the field; AI_ENABLED=false keeps the free checks
+    # only (no model call). The model call is bounded by the timeout; past it
+    # the review falls back to the free checks (status "partial").
+    draft_review_enabled: bool = True
+    draft_review_ai_enabled: bool = True
+    draft_review_timeout_seconds: float = 45.0
+    # SIM-234: write the review into the delivered .docx as Word comments by
+    # "SimplerToday AI" (one per suggestion, one per unfilled placeholder;
+    # draftReview.inDocument=true when placed). The file is uploaded once,
+    # after the review. Keep false until the backend's open-changes scanner
+    # exempts AI comments in that environment, or every revision is refused.
+    draft_review_docx_comments_enabled: bool = False
+    # SIM-239: link each date and amount of a delivered English draft to the
+    # case document that states it (ai_response.draftSources), deterministic
+    # (no model call), bounded by the timeout. Not-found facts add one
+    # "unsourced_fact" review item. DOCX_COMMENTS also writes them into the
+    # Word file, only when SIM-234's comments flag is on too.
+    draft_sources_enabled: bool = False
+    draft_sources_timeout_seconds: float = 8.0
+    draft_sources_docx_comments_enabled: bool = False
+    # SIM-238: check every judgment citation (Indian Kanoon, then Vertex AI
+    # Search) and statute section (the statutory register) of a delivered
+    # English draft; problems become "citation" review items. Runs alongside
+    # the AI review layer, bounded by its own timeout. Only the citation
+    # string leaves the service, never a case name. Indian Kanoon requests are
+    # rate limited process-wide (min interval, max concurrency). MODEL_EXTRACT
+    # adds one metered model call (task "draft_citation_extract") that points
+    # at citations the patterns missed (verbatim text only).
+    draft_citation_check_enabled: bool = False
+    draft_citation_check_timeout_seconds: float = 20.0
+    draft_citation_kanoon_min_interval_seconds: float = 1.0
+    draft_citation_kanoon_max_concurrency: int = 2
+    draft_citation_model_extract_enabled: bool = False
+    # SIM-237: fill advocate placeholders from the case's advocates on record
+    # (user_message_request.advocatesOnRecord / advocateDirectory /
+    # assistingAdvocate), ask once when the case has no list, and mask the
+    # values in every later prompt. Off: every helper is the identity.
+    advocate_profile_fill_enabled: bool = True
     chirp_region: str = "us"  # Speech-to-Text V2 regional endpoint (us / eu / asia)
     audio_languages: str = (
         "en-IN,hi-IN"  # Comma-separated language codes (Chirp 3 diarization-supported)

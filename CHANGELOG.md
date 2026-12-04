@@ -7,7 +7,215 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **SIM-245: revise a draft that has pending tracked changes or comments.**
+  A drafting revision whose latest version (`latestVersion`) still has
+  pending tracked changes or lawyer comments is no longer refused with
+  `draftRefusal.code: "open_changes"`. Instead (product owner, 2026-12-03):
+  every pending tracked change is accepted first, in the main text,
+  headers, footers, footnotes and endnotes (`w:ins`/`w:moveTo` kept,
+  `w:del`/`w:moveFrom` removed, formatting-change records dropped;
+  new `app/processing/docx_accept_changes.py`); the AI revises the accepted
+  text and writes its revision as new `SimplerToday AI` tracked changes
+  (SIM-220) or a clean file as before; every non-AI comment, replies
+  included, is kept in the delivered file with its author, date, initials,
+  text and threading (new `app/processing/docx_lawyer_comments.py`: kept in
+  place when its text is still visible, else re-anchored on that text,
+  else on the first non-empty body paragraph); SIM-234 still strips the
+  AI's own comments first and adds the new review's comments after. The
+  reply (`ai_response.content`) ends with "N pending changes were accepted
+  before revising." (counts only). `latestVersion.openChanges` no longer
+  refuses before download. Unchanged: an unreadable base (and a base whose
+  changes cannot be accepted, reason `accept_failed`) refuses as
+  `base_unreadable`; the backend's `DRAFT_EDITOR_OPEN` / `DRAFT_FILE_SAVING`
+  refusals. **Socket payloads: no field added or removed;** `open_changes`
+  is no longer produced while the setting is on, and `content` gains the
+  count sentence. New setting `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`
+  (**default true**; false restores the SIM-219 refusal exactly). New log
+  lines (counts only): `draft_lawyer_comments outcome= comments= kept=
+  reanchored= fallback= with_thread= added= replies=`, and `accepted=` /
+  `kept_comments=` on `draft_revise_from_base`. **Deploy order: the backend
+  guard change (no `DRAFT_HAS_OPEN_CHANGES`) first, then this.** Specs:
+  `specs/*/SIM-245-revise-with-pending-changes.md`. Needs `make e2e` before
+  deploy (drafting handler path).
+
+### Added
+
+- **SIM-238: every judgment and section cited in a draft, checked.** Behind
+  the new flag `DRAFT_CITATION_CHECK_ENABLED` (**default false**), the SIM-230
+  review of every English draft or revision now also checks its citations
+  (`app/langgraph/draft_citation_check.py`). Judgment citations (SCC with or
+  without a series, SCC OnLine, AIR, SCR, `YYYY INSC N`, High Court neutral
+  citations `YYYY:CODE:N`) and section references with their act are
+  extracted by deterministic patterns. Sections are checked against the
+  statutory register and section index: not in the act or omitted (high),
+  repealed act (medium), IPC/CrPC/Evidence Act superseded with the mapped
+  BNS/BNSS/BSA section (medium). Judgments are searched on Indian Kanoon by
+  the quoted citation string (**never the case name**), up to two pages
+  fetched and compared field by field across the reporter's known
+  renderings, then the case name against the title; Vertex AI Search is the
+  fallback. `not_found` (high) only when every source answered;
+  `name_mismatch` (medium); a source failure, rate limit, timeout or the cap
+  of 15 judgments is `could_not_check` (one grouped low item, no
+  `applyInstruction`). At most 8 per-citation items plus one folded item;
+  instructions ask the lawyer, never propose a citation. Runs concurrently
+  with the AI review, bounded by `DRAFT_CITATION_CHECK_TIMEOUT_SECONDS`
+  (20 s). Indian Kanoon requests are rate limited process-wide
+  (`DRAFT_CITATION_KANOON_MIN_INTERVAL_SECONDS` 1 s,
+  `DRAFT_CITATION_KANOON_MAX_CONCURRENCY` 2) with a 60 s pause after a
+  429/503; lookups are cached per citation in memory (found 7 days, not
+  found 1 day; never `could_not_check`). Vertex queries are billed as
+  `searchQueries` in the turn's metadata. Optional, **default false**:
+  `DRAFT_CITATION_MODEL_EXTRACT_ENABLED`, one metered model call
+  (`task="draft_citation_extract"`) that can only point at verbatim draft
+  text. New status-returning `search_indiankanoon_checked` /
+  `fetch_judgment_text_checked` (`app/search/case_law_finder.py`) and
+  Vertex `search_indiankanoon_checked`; the old functions are unchanged
+  wrappers. `citation_in_text` moved there from the Case Laws handler
+  (alias kept, behaviour unchanged). SIM-234 anchor rule: an item that
+  carries an internal anchor keeps it whatever its source, so each citation
+  comment sits on the citation's own text.
+  **Socket payload change (semantics only, no shape change):** the existing
+  `draftReview` category `citation` now also carries high and medium items
+  and a low item without `applyInstruction`; before, it was only the low
+  correspondence item. The backend's `draft-review.util.ts` must not filter
+  severities per category before the flag goes on.
+
+- **SIM-239: the source of every date and amount in a draft.** Behind the
+  new flag `DRAFT_SOURCES_ENABLED` (**default false**), each English draft or
+  revision delivered by the Drafting Assistant has its dates (full day, month
+  and year, Indian forms, day-first) and rupee amounts (`Rs.`/`₹`/`INR`/
+  `Rupees`, lakh/crore, Indian or Western grouping) matched in code against
+  the case's stored evidence passages (`app/rag/draft_sources.py`; no model,
+  embedding or search call). Each occurrence is `found` (document, annexure,
+  page, or spreadsheet sheet/row, or audio timestamp, and a verbatim quote;
+  a paper-book index / list of dates / synopsis page only as a last resort),
+  `provided` (the lawyer gave the value in the drafting chat) or
+  `not_found`. Not facts: placeholders and blanks, `<check total>` markers
+  and table total rows, the prayer, verification and signature sections,
+  `Date:`/`Place:` lines, case-law citation sentences, advocate tokens, the
+  draft's own date, bare years, section numbers, amounts in words, anything
+  in a non-English draft. Runs alongside the export and the SIM-230 review,
+  in a worker thread, bounded by `DRAFT_SOURCES_TIMEOUT_SECONDS` (8 s); a
+  timeout or error ships the draft and review without sources. At most 200
+  facts per draft. With SIM-234's comments on and
+  `DRAFT_SOURCES_DOCX_COMMENTS_ENABLED` (**default false**), each fact also
+  gets a Word comment (its source, or "Not found in the case documents"),
+  after the suggestion and placeholder comments, within the 500 limit.
+  **Socket payload changes:** new optional `ai_response.draftSources`
+  (`[DraftFactSource]`, additive: `{id, kind, text, start, end, value,
+  status, source?}`, `source` in the `Citation` shape), re-sent with the
+  same `draftDocument.version` like `draftReview`; and a **new
+  `draftReview.suggestions[].category` value `unsourced_fact`** (one
+  count-only, medium free-check item, "N dates and amounts not found in the
+  case documents"; values never in the text). The category widens a closed
+  enum: the backend's `draft-review.util.ts` must accept it before the flag
+  goes on. **Purge fix:** the workspace purge now clears the module-level
+  panel-attribution cache (`app.rag.attribution.forget_workspace`, same
+  name and signature as SIM-244), which holds the case's evidence text.
+  Frontend: mark each fact in the draft view and open its source.
+
+- **SIM-234: draft review suggestions as comments in the editor.** Behind
+  the new flag `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED` (**default false**), every
+  draft delivered with a SIM-230 review carries that review in its Word file
+  as comments by `SimplerToday AI`: one per suggestion (`HIGH: <title>`, then
+  the detail; never the `applyInstruction`) on the text it is about, and one
+  per unfilled placeholder occurrence. Anchors come from an optional internal
+  `anchor` quote the existing `draft_review` call may now return (validated
+  against the draft, never stored or emitted), the item's heading, or the
+  free check's own marker; otherwise the first body paragraph. A safety limit
+  of 500 comments per file logs one count-only warning. The export now waits
+  for the review just before its upload, so the file is uploaded once, after
+  the review (at most one upload time added to the turn; no new model call,
+  no new storage). Any failure ships the file without comments. Translations,
+  finalize re-exports and rebuilds get none.
+  **Socket payload change (additive):** `ai_response.draftReview.inDocument`
+  (`true` only when the delivered file carries the comments). **Meaning
+  changes:** the file behind `draftDocument.downloadUrl` now carries comments;
+  `draftRefusal.comments` counts non-AI comments only; the shared
+  **"open changes" contract** exempts a `w:comment` whose author is exactly
+  `SimplerToday AI` (the same name SIM-220 tracked changes use, now one
+  constant, `AI_AUTHOR`), while every other comment, a lawyer's reply in an
+  AI thread included, and every tracked change, the AI's own included, still
+  blocks a revision. The AI strips its own comments from the lawyer's file
+  before writing a tracked revision into it (lawyer replies kept and
+  re-anchored; tracked changes never touched). The same algorithm is the
+  reference for the backend's clean download: new contract section
+  "Removing AI review comments" and fictional fixtures in
+  `tests/fixtures/ai_review_comments/`. **Deploy order:** the backend must
+  first, in each environment, exempt AI comments in `scanOpenChanges`,
+  reserve the display name `SimplerToday AI`, offer the clean download and
+  pass `draftReview.inDocument` through `draft-review.util.ts`; only then set
+  the flag, or every revision of an AI draft is refused as open changes. The
+  frontend needs the one-line "N review suggestions are in the document —
+  Open Editor" note and the clean-download action. `make e2e` and the manual
+  ONLYOFFICE checks (AC-37 to AC-43) are required before the flag goes on.
+
+- **SIM-230: the Drafting Assistant reviews every draft and says what is
+  still needed.** After each delivered draft or revision the lawyer gets a
+  readiness score (0-100) and a short, prioritised list of suggestions: free
+  checks (unfilled placeholders, required template fields with no value,
+  missing template sections, decorative citations in correspondence, wrong
+  table totals, and standard parts such as prayer, verification, signature
+  and date/place for drafts without a template outline) plus one AI review
+  (missing legal requisites, facts in the case brief the draft does not use,
+  annexure gaps, inconsistencies, formatting), at most 8 AI items, each
+  checked in code and any case fact grounded in the case brief. Each
+  suggestion carries an `applyInstruction`; sending it back as the next chat
+  message makes the next version through the normal revision path. The AI
+  review runs alongside the Word export and is bounded by a timeout; a
+  timeout, model error, block or unparseable reply falls back to the free
+  checks (`status: partial`) and never delays or fails the draft beyond it.
+  Translations and finalize re-exports get no review. One billed model call
+  per draft (route key `draft_review`), reported in the same `ai_response`
+  `metadata`. One `draft_review` log line per draft (counts only).
+  **Socket payload change (additive):** `ai_response` gains optional
+  `draftReview` `{version, status, score, suggestions[]}` on
+  DRAFTING_ASSISTANT replies that carry `draftDocument`; a `view`
+  collaborator gets it without `applyInstruction`. No inbound change, no new
+  event; consumers that ignore unknown fields are unaffected. Backend and
+  frontend need a linked ticket to store and render it. New optional env:
+  `DRAFT_REVIEW_ENABLED` (true), `DRAFT_REVIEW_AI_ENABLED` (true),
+  `DRAFT_REVIEW_TIMEOUT_SECONDS` (45). `make e2e` and a manual drafting check
+  against a connected backend are required before release.
+### Added
+
+- **SIM-229: compare two saved draft versions side by side.** **Socket
+  payload change: two NEW events**, `draft_compare_request` (backend → AI)
+  and `draft_compare_response` (AI → backend); no existing payload changes.
+  Each side is a stored version by signed link (`version`, `url`, `sha256`)
+  or inline Markdown / editor HTML. The answer aligns the versions block by
+  block with word-level highlight spans (`blocks`), counts (`stats`), and an
+  optional AI summary of the legally material changes (`summary`,
+  `summaryStatus`): one metered model call over the changed blocks only
+  (route key `draft_compare_summary`), validated so it cannot add a figure or
+  a name. The diff is deterministic and never depends on the summary. Always
+  answered, including errors (`invalid_request`, `base_unreadable`,
+  `digest_mismatch`, `too_large`, `timeout`, `compare_failed`, with
+  `errorSide`); idempotent on `requestId` (10-minute replay); a deleted case
+  is refused without revoking its purge; Stop does not cancel it. The
+  SIM-220 Markdown diff helpers move to `app/processing/_md_diff.py` with no
+  behaviour change. New optional env: `DRAFT_COMPARE_TIMEOUT_SECONDS` (120),
+  `DRAFT_COMPARE_MAX_CHARS` (500000), `DRAFT_COMPARE_MAX_RESPONSE_BYTES`
+  (900000), `DRAFT_COMPARE_SUMMARY_ENABLED` (true),
+  `DRAFT_COMPARE_SUMMARY_MAX_CHARS` (60000),
+  `DRAFT_COMPARE_SUMMARY_TIMEOUT_SECONDS` (60). Needs backend and frontend
+  sign-off on the contract before release.
+
 ### Fixed
+
+- **SIM-244: deleting a workspace erases its cached citation evidence.** The
+  panel-citation attributor (`app/rag/attribution.py`) kept each case's
+  evidence passages in a module-level cache for up to 120 s, and an expired
+  entry was only dropped when read again. The purge's memory sweep reaches only
+  the event handler's own state, so after `workspace_deleted` the case's
+  evidence text could stay in memory indefinitely. The purge now clears it by
+  name (`forget_workspace`), and an attributor built while the case was being
+  purged, or while its evidence changed, is no longer cached. The purge also
+  clears the legacy per-workspace conversation memory
+  (`app/vectorstore/memory.py`), which held chat text and was likewise out of
+  the sweep's reach. No socket payload change.
 
 - **SIM-229: a template's "Page X of Y" footer counts the pages again.** A
   template whose page-number fields had been flattened to plain text (copied,

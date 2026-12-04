@@ -346,7 +346,8 @@ async def test_saved_session_never_holds_the_base_file(fakes, monkeypatch):
 async def test_next_turn_on_the_tracked_file_is_refused_without_a_model_call(fakes, monkeypatch):
     # AC-9 through the turn: the lawyer's next request, sent with the file
     # this service wrote as its base, is refused as open changes before any
-    # model call.
+    # model call. SIM-245: that is the behaviour with the setting off.
+    monkeypatch.setattr(settings, "draft_revise_with_pending_changes_enabled", False)
     first = await _turn()
     assert first["draftDocument"]["trackedChanges"] is True
     tracked_file = fakes.uploads[0]

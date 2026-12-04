@@ -2055,6 +2055,28 @@ def _build_style_block(
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+# SIM-237: advocate slots are filled in code from the case's advocates on
+# record. The render only has to name the slot with one of these labels.
+ADVOCATE_SLOT_LABELS_INSTRUCTION = """ADVOCATE SLOTS (filled automatically after you write the draft):
+  - When the draft needs an advocate's details and they are not given above,
+    write them as these exact placeholders: <Advocate Name>, <Enrolment No.>,
+    <Bar Council>, <Advocate Designation>, <Advocate Mobile>,
+    <Advocate Email>, <Chamber Address>.
+  - A full advocate signature block that the draft needs is the single line
+    <Advocate Details>, on its own line.
+  - Number further advocates on record: <Advocate Name 2>, <Enrolment No. 2>.
+    Use <Senior Advocate> and <Advocate-on-Record> for those designations,
+    and <Through> for a junior advocate's "through" line.
+  - Never use these labels for a party's, client's or the other side's
+    details, and never invent an advocate's details."""
+
+# SIM-237: added to a prompt only when the text in it carries a token.
+PROFILE_TOKEN_INSTRUCTION = (
+    "Tokens like {{onrecord1.name}} stand for advocates' details. Copy them "
+    "exactly. Never expand, translate or remove them."
+)
+
+
 def build_draft_render_prompt(
     role: str,
     case_summary: str,
@@ -2073,6 +2095,7 @@ def build_draft_render_prompt(
     structure_style: Optional[str] = None,
     guardrail_level: Optional[str] = None,
     template_document_type: Optional[str] = None,
+    advocate_slot_labels: bool = False,
 ) -> str:
     """Build the user prompt for final draft rendering.
 
@@ -2085,6 +2108,10 @@ def build_draft_render_prompt(
     `template_document_type` is the template's classified document type; with
     the draft title it decides the document CLASS (see `infer_document_class`),
     which gates the correspondence citation discipline below.
+
+    `advocate_slot_labels` (SIM-237) adds ADVOCATE_SLOT_LABELS_INSTRUCTION:
+    the fixed labels for advocate slots, filled afterwards in code. Labels
+    only; no advocate's details are ever in this prompt.
     """
     role_upper = (role or DEFAULT_WORKSPACE_ROLE).strip().upper()
     document_class = infer_document_class(draft_title, template_document_type)
@@ -2412,6 +2439,10 @@ genuinely missing.
         else ""
     )
 
+    advocate_block = (
+        "\n" + ADVOCATE_SLOT_LABELS_INSTRUCTION + "\n" if advocate_slot_labels else ""
+    )
+
     return f"""WORKSPACE ROLE: {role_upper}
 MODE: {mode}
 
@@ -2473,7 +2504,7 @@ FORMAT CONTRACT (the draft is converted to a Word file exactly as written):
     and the execution page with its own ## heading.
   - Signature and witness blocks: one item per line, ending each line with
     two spaces so the line breaks are kept.
-"""
+{advocate_block}"""
 
 
 # ---------------------------------------------------------------------------
@@ -4033,3 +4064,219 @@ def build_router_prompt(
     )
 
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# SIM-230) Review of a delivered draft (route key ``draft_review``)
+# ---------------------------------------------------------------------------
+
+DRAFT_REVIEW_INSTRUCTION = """You are a senior Indian litigation lawyer reviewing
+a draft prepared by a colleague before it is filed or sent. You do NOT
+rewrite the draft. You list only what is still MISSING or INCONSISTENT, most
+important first, so the colleague can fix it.
+
+Look for, in this order of importance:
+- legal_requisite: a requirement of Indian procedure or law the document
+  needs and does not meet (e.g. statutory notice period, limitation,
+  jurisdiction and cause-of-action paragraphs, valuation and court fee,
+  affidavit in support, verification under the CPC, mandatory statements of
+  the relevant special act). Current criminal law is the BNS, BNSS and BSA;
+  cite the IPC, CrPC or Indian Evidence Act only as superseded law that still
+  governs facts before 1 July 2024, never as current law. Civil procedure is
+  the CPC; name special acts where they apply.
+- missing_fact: a fact that IS in the case material you are given and that
+  the draft should use but does not. Every missing_fact item MUST carry
+  `evidence`: a short quote copied word for word from the case material. If
+  you cannot quote it, do not report it.
+- annexure: a document the draft refers to as an annexure or exhibit but does
+  not list, number or describe consistently.
+- consistency: names, dates, amounts or references that differ between two
+  places in the draft, or between the draft and the case material.
+- formatting: numbering, headings or layout that would be returned by a court
+  registry or look unprofessional.
+
+Rules:
+- Never invent a fact, a name, a date, an amount or a provision.
+- Do not repeat anything listed under ALREADY REPORTED.
+- At most 8 items. Fewer is better than weak items; return an empty list if
+  the draft is ready.
+- `severity`: high = the document cannot be filed/sent as is; medium = it
+  weakens the document; low = polish.
+- `title`: one line, at most 100 characters. `detail`: what is missing and
+  where, at most 500 characters. `location`: the heading it concerns, if any.
+- `applyInstruction`: an instruction to the drafting assistant, at most 350
+  characters, starting "Revise the draft to ...". When the value needed is not
+  in the case material, write "Ask me for ... and add it to ..." instead.
+- `anchor` (optional): a short phrase, at most 160 characters, copied word for
+  word from the DRAFT, that the item is about; it marks where the item applies
+  in the document. Omit it when the item is about something absent from the
+  draft. Never quote the case material here.
+- Return ONLY JSON: {"suggestions": [{"category", "severity", "title",
+  "detail", "location", "applyInstruction", "evidence", "anchor"}]}.
+"""
+
+
+def build_draft_review_prompt(
+    *,
+    draft_markdown: str,
+    role: str,
+    draft_title: str = "",
+    document_type: str = "",
+    template_tone: str = "",
+    filing_context: str = "",
+    guardrail_level: str = "",
+    case_summary: str = "",
+    case_facts_brief: str = "",
+    applicable_laws_brief: str = "",
+    already_reported: Optional[List[str]] = None,
+    categories: Optional[Any] = None,
+) -> str:
+    """Build the user prompt for the draft review (SIM-230).
+
+    Carries the draft, its blueprint, the case brief the draft was written
+    from and the free-check findings. App users (participants, the asker)
+    are never part of it.
+    """
+    role_upper = (role or DEFAULT_WORKSPACE_ROLE).strip().upper()
+    blueprint = [
+        "- title: {}".format((draft_title or "(untitled)").strip()),
+        "- document type: {}".format((document_type or "(not classified)").strip()),
+    ]
+    if template_tone:
+        blueprint.append("- tone: {}".format(template_tone.strip()))
+    if filing_context:
+        blueprint.append("- filing context: {}".format(filing_context.strip()))
+    if guardrail_level:
+        blueprint.append("- guardrail level: {}".format(guardrail_level.strip()))
+    reported = [str(t).strip() for t in (already_reported or []) if str(t).strip()]
+    reported_block = "\n".join("- {}".format(t) for t in reported) or "- (nothing)"
+    cats = ", ".join(categories or ())
+    return """REVIEW AS COUNSEL FOR: {role} (the workspace role; frame every
+requisite and gap from this side, under Indian law: BNS/BNSS/BSA, CPC and the
+relevant special acts).
+
+DRAFT BLUEPRINT:
+{blueprint}
+
+CASE MATERIAL (the only source of facts; quote `evidence` from here):
+CASE SUMMARY:
+{summary}
+
+CASE FACTS:
+{facts}
+
+APPLICABLE LAWS (as identified for the case):
+{laws}
+
+ALREADY REPORTED (do not repeat):
+{reported}
+
+ALLOWED CATEGORIES: {cats}
+
+DRAFT TO REVIEW:
+\"\"\"
+{draft}
+\"\"\"
+
+TASK: list what is still missing or inconsistent in the draft, as the JSON
+object described in the system instruction. Suggest only; never rewrite the
+draft; never invent a fact. Where an item concerns specific text, give its
+`anchor`: a short phrase copied exactly from the DRAFT above.
+""".format(
+        role=role_upper,
+        blueprint="\n".join(blueprint),
+        summary=(case_summary or "(none)").strip(),
+        facts=(case_facts_brief or "(none)").strip(),
+        laws=(applicable_laws_brief or "(none)").strip(),
+        reported=reported_block,
+        cats=cats,
+        draft=(draft_markdown or "").strip(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# SIM-238: optional model fallback that points at judgment citations the
+# deterministic patterns missed. Its output is only ever a pointer: each
+# string must be a verbatim substring of the draft that parses as a citation.
+# ---------------------------------------------------------------------------
+
+DRAFT_CITATION_EXTRACT_INSTRUCTION = """You find the judgment citations in an
+Indian legal draft.
+
+Rules:
+- A judgment citation is the reporter reference of a reported judgment: for
+  example a "(year) volume SCC page" form, "year SCC OnLine court page",
+  "AIR year court page", "(year) volume SCR page", a Supreme Court neutral
+  citation "year INSC number", or a High Court neutral citation
+  "year:CODE:number".
+- Copy each citation character for character from the DRAFT. Copy only the
+  citation itself, never the case name, the court's name in words or any
+  other text.
+- Never correct, complete, normalise or invent a citation. If a citation is
+  incomplete in the draft, leave it out.
+- Statute sections, articles, orders and rules are not judgment citations.
+- Return ONLY a JSON array of strings. Return [] when there is none.
+"""
+
+
+def build_draft_citation_extract_prompt(
+    *, draft_markdown: str, already_found: Optional[List[str]] = None
+) -> str:
+    """Build the user prompt for the optional citation extraction (SIM-238)."""
+    found = [str(c).strip() for c in (already_found or []) if str(c).strip()]
+    found_block = "\n".join("- {}".format(c) for c in found) or "- (none)"
+    return """ALREADY FOUND (do not repeat):
+{found}
+
+DRAFT:
+\"\"\"
+{draft}
+\"\"\"
+
+TASK: list every other judgment citation in the DRAFT, copied exactly, as a
+JSON array of strings.
+""".format(found=found_block, draft=(draft_markdown or "").strip())
+# ---------------------------------------------------------------- SIM-229
+# Draft version comparison: a neutral summary of what changed between two
+# saved versions. No role, case summary or participant goes into it.
+
+DRAFT_COMPARE_SUMMARY_INSTRUCTION = (
+    "You summarise the changes between two saved versions of a legal draft "
+    "for the lawyer who wrote it. You are given ONLY the blocks that changed, "
+    "each with its number, the kind of change (changed / inserted / deleted), "
+    "its text BEFORE and its text AFTER.\n"
+    "Rules:\n"
+    "- Describe the changes neutrally and briefly. Do not judge them, advise "
+    "  on them or give a legal opinion.\n"
+    "- Flag every change to: parties (a name, a party's role or description), "
+    "  amounts (any sum, rate, quantity or percentage), dates (any date, "
+    "  period or deadline), reliefs (what is prayed for or demanded), and "
+    "  clauses added or removed.\n"
+    "- Use ONLY text that appears in the changes given. Never add a fact, "
+    "  figure, name or date that is not in the block you cite. Quote figures "
+    "  and names exactly as written.\n"
+    "- Each material change cites the number of ONE block it describes as "
+    "  `blockIndex`. Category is one of: parties, amounts, dates, reliefs, "
+    "  clause_added, clause_removed, other.\n"
+    "- At most 20 material changes; leave out pure wording or punctuation "
+    "  edits that change no meaning. The overview is at most three sentences.\n"
+    "Output strict JSON ONLY, no commentary, no fences:\n"
+    "{\"overview\": \"<text>\", \"materialChanges\": [{\"blockIndex\": <int>, "
+    "\"category\": \"<category>\", \"description\": \"<text>\"}]}"
+)
+
+
+def build_draft_compare_summary_prompt(changes: str) -> str:
+    """User prompt for the comparison summary.
+
+    ``changes`` is the listing from ``draft_compare.summary_input`` (changed
+    blocks only, each headed ``[BLOCK n]``).
+    """
+    return f"""CHANGES BETWEEN THE TWO VERSIONS (only blocks that changed):
+
+{changes or "(no changes)"}
+
+Summarise these changes per your instructions.
+OUTPUT — strict JSON object only:
+{{"overview": "...", "materialChanges": [{{"blockIndex": 0, "category": "amounts", "description": "..."}}]}}
+"""

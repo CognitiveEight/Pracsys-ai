@@ -4,7 +4,7 @@ Feature mixin extracted from events.py — methods moved verbatim.
 """
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 
@@ -177,6 +177,7 @@ class SuggestionChipsMixin:
         open_questions: List[Dict[str, Any]],
         last_assistant_message: str,
         last_draft_markdown: str,
+        mask: Optional[Callable[[str], str]] = None,
     ) -> List[str]:
         """
         Drafting-specific suggestion chips for the chip strip at the bottom
@@ -191,6 +192,9 @@ class SuggestionChipsMixin:
         lawyer's next message — clicking "Strengthen Grounds" sends the
         text "Strengthen Grounds" back as a follow-up turn. Indian-law
         framing only; no IPC.
+
+        SIM-237: ``mask`` (the turn's advocate masking) is applied to every
+        text that reaches the prompt; a chip that echoes a token is dropped.
         """
 
         status = (draft_status or "").strip().lower()
@@ -200,6 +204,14 @@ class SuggestionChipsMixin:
         open_q_text = "\n".join(
             f"- {q.get('label')}" for q in (open_questions or []) if q.get("label")
         )[:600]
+        if mask is not None:
+            # Masked before the cut, so a value is never cut in half and
+            # half-exposed at the 600/1200-char limit.
+            msg_preview = mask(last_assistant_message or "")[:600]
+            draft_preview = mask(last_draft_markdown or "")[:1200]
+            open_q_text = mask("\n".join(
+                f"- {q.get('label')}" for q in (open_questions or []) if q.get("label")
+            ))[:600]
 
         # Mode-specific guidance for the model.
         if status == "gathering_info":
@@ -267,7 +279,7 @@ class SuggestionChipsMixin:
         seen: set = set()
         for item in arr:
             s = str(item or "").strip().strip('"').strip("'").rstrip(".!?,;:")
-            if not s or len(s) > 60:
+            if not s or len(s) > 60 or "{{" in s:
                 continue
             key = s.lower()
             if key in seen:

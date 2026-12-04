@@ -140,6 +140,15 @@ def _is_total_row(cells: List[str]) -> bool:
     return False
 
 
+def is_total_line(line: str) -> bool:
+    """Whether a Markdown table row is a total row (SIM-239): code computes
+    those figures, so they are not facts to source. Non-table lines are
+    never total rows here."""
+    if not (line or "").lstrip().startswith("|"):
+        return False
+    return _is_total_row(_split_row(line))
+
+
 def check_table_totals(markdown: str, *, fix: bool = False) -> Tuple[str, List[TotalIssue]]:
     """Recompute every table total; flag (or fix) the wrong ones."""
     if not markdown or "|" not in markdown:

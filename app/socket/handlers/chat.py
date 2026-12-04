@@ -123,6 +123,23 @@ def _revision_base_fields(payload: Any) -> Dict[str, Any]:
     }
 
 
+def _advocate_fields(payload: Any) -> Dict[str, Any]:
+    """SIM-237 request fields for the drafting agent (plain dicts).
+
+    Only the fields that are present are passed; the agent validates them
+    (``advocate_fill.context_from_request``). Never logged.
+    """
+    out: Dict[str, Any] = {}
+    for key in ("advocatesOnRecord", "advocateDirectory"):
+        items = getattr(payload, key, None)
+        if items:
+            out[key] = [item.model_dump() for item in items]
+    assisting = getattr(payload, "assistingAdvocate", None)
+    if assisting is not None:
+        out["assistingAdvocate"] = assisting.model_dump()
+    return out
+
+
 def _payload_fingerprint(payload: Any) -> str:
     """Stable hash of a panel payload, to tell an unchanged replay from a new one."""
     try:
@@ -567,12 +584,16 @@ class ChatMixin:
         workspace_id: str,
         user_id: str,
         chat_id: str,
+        mutations_allowed: bool = True,
     ) -> None:
         """Drive one turn of the Drafting Assistant conversation.
 
         Builds a lightweight case-context dict from already-cached panels,
         invokes the drafting agent, and emits an augmented `ai_response`
-        with `draftStatus`, `openQuestions`, and (when ready) `draftDocument`.
+        with `draftStatus`, `openQuestions`, and (when ready) `draftDocument`
+        and its `draftReview` (SIM-230) and `draftSources` (SIM-239). A `view` collaborator
+        (``mutations_allowed`` false) gets the review without any
+        `applyInstruction`; drafting itself stays open to them (SIM-219).
         """
         actionable_id = (payload.actionableId or "").strip()
         if not actionable_id:
@@ -678,6 +699,11 @@ class ChatMixin:
             "draftId": (payload.draftId or "").strip() or None,
             **_revision_base_fields(payload),
             "draftOrigin": payload.draftOrigin,
+            # SIM-237: the advocates on record, the directory (only while the
+            # case has no list) and the sender's own entry. Turn-local in the
+            # agent; never logged and never copied into case_context.
+            **_advocate_fields(payload),
+            "mutationsAllowed": bool(mutations_allowed),
         }
 
         # When the turn may need to resolve/match a template (a suggested-draft
@@ -735,6 +761,19 @@ class ChatMixin:
         }
         if ai_response_payload["draftDocument"] is None:
             ai_response_payload.pop("draftDocument", None)
+        # SIM-230: the review of the draft version returned, only next to it.
+        draft_review = turn.get("draftReview")
+        if draft_review and "draftDocument" in ai_response_payload:
+            if not mutations_allowed:
+                from app.langgraph.draft_review import strip_apply_instructions
+
+                draft_review = strip_apply_instructions(draft_review)
+            ai_response_payload["draftReview"] = draft_review
+        # SIM-239: the sources of the returned version's dates and amounts,
+        # only next to it. Read-only, so a `view` collaborator gets the same.
+        draft_sources = turn.get("draftSources")
+        if draft_sources is not None and "draftDocument" in ai_response_payload:
+            ai_response_payload["draftSources"] = draft_sources
         # SIM-219: the agent refused to revise the backend's latest version
         # (open tracked changes / comments, or the file could not be read).
         # Sent instead of draftDocument; no model was called this turn.
@@ -742,6 +781,15 @@ class ChatMixin:
         if draft_refusal:
             ai_response_payload["draftRefusal"] = draft_refusal
             ai_response_payload.pop("draftDocument", None)
+            ai_response_payload.pop("draftReview", None)
+            ai_response_payload.pop("draftSources", None)
+        # SIM-237: the lawyer's chat pick of advocates, saved to the case by
+        # the backend. A case mutation: never sent for a `view` asker.
+        selected_advocates = turn.get("advocatesOnRecordSelected")
+        if selected_advocates and mutations_allowed:
+            ai_response_payload["advocatesOnRecordSelected"] = [
+                str(a) for a in selected_advocates
+            ]
 
         # Generate drafting-specific chips so the bottom strip in the
         # Drafting Assistant panel shows draft-actionable prompts ("Adjust
@@ -762,6 +810,9 @@ class ChatMixin:
                 last_assistant_message=ai_response_payload["content"],
                 last_draft_markdown=(turn.get("draftDocument") or {}).get("content")
                 or "",
+                # SIM-237: the turn's advocate values become tokens in the
+                # chips prompt (None when there are none).
+                mask=turn.get("advocateMask"),
             )
             if chips:
                 # Cache under both keys so on_probing_prompts_request can find
@@ -923,6 +974,7 @@ class ChatMixin:
                     workspace_id=workspace_id,
                     user_id=user_id,
                     chat_id=chat_id,
+                    mutations_allowed=mutations_allowed,
                 )
                 return
 

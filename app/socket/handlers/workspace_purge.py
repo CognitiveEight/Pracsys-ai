@@ -30,6 +30,8 @@ What "delete everything under it" covers
 - Qdrant: document chunks AND every workspace state-cache point, via a single
   workspace_id-scoped delete.
 - The workspace context and any files staged on local disk.
+- Generated draft Word files under ``drafts/<workspaceId>/`` in the drafts
+  bucket (``app.storage.draft_files``, SIM-211).
 - Every in-memory cache in the event handler keyed by this workspace.
 - Future writes: a purged workspace is blocked at
   ``app.workspace.persistence`` so an upsert already in flight cannot land
@@ -50,6 +52,7 @@ from loguru import logger
 
 from app.observability.audit import audit_logger
 from app.socket.schemas import WorkspaceDeletedPayload
+from app.storage import draft_files
 from app.workspace.manager import workspace_manager
 from app.workspace.persistence import (
     allow_workspace_persistence,
@@ -455,6 +458,13 @@ class WorkspacePurgeMixin:
         #    the manager short-circuits on a workspace it never loaded.
         await vector_store.delete_workspace(workspace_id)
 
+        # 6. Generated draft Word files (SIM-211): everything under
+        #    drafts/<workspaceId>/ in the drafts bucket. A storage error raises,
+        #    so the purge retries and escalates rather than reporting success.
+        draft_files_deleted = await asyncio.to_thread(
+            draft_files.delete_workspace_draft_files, workspace_id
+        )
+
         self._pending_purges.pop(workspace_id, None)
         self._purged_workspaces[workspace_id] = {
             "purgedAt": datetime.now(timezone.utc).isoformat(),
@@ -465,12 +475,13 @@ class WorkspacePurgeMixin:
 
         logger.success(
             "Workspace {} purged (owner={}, reason={}, request={}) — {} in-memory "
-            "entr(ies) cleared",
+            "entr(ies) cleared, {} draft file(s) deleted",
             workspace_id,
             user_id or "<unknown>",
             reason or "unspecified",
             request_id or "<none>",
             cleared,
+            draft_files_deleted,
         )
         audit_logger.log_event(
             "workspace_purged",
@@ -480,6 +491,7 @@ class WorkspacePurgeMixin:
                 "request_id": request_id,
                 "reason": reason,
                 "cleared_entries": cleared,
+                "draft_files_deleted": draft_files_deleted,
             },
         )
 
@@ -608,6 +620,36 @@ class WorkspacePurgeMixin:
                 "Clearing workspace usage ledger failed (workspace={}): {}",
                 workspace_id,
                 ledger_error,
+            )
+
+        # Panel-citation attributor (module-level, app/rag/attribution.py):
+        # holds the case's evidence passages for up to its TTL, and an expired
+        # entry is only dropped when read again (SIM-244). SIM-239's draft
+        # sources read it too.
+        try:
+            from app.rag.attribution import forget_workspace as forget_attribution
+
+            if forget_attribution(workspace_id):
+                removed += 1
+        except Exception as attribution_error:  # pragma: no cover - best effort
+            logger.debug(
+                "Clearing attribution cache failed (workspace={}): {}",
+                workspace_id,
+                attribution_error,
+            )
+
+        # Legacy per-workspace conversation memory (app/vectorstore/memory.py,
+        # a module-level singleton): holds chat message text when populated.
+        try:
+            from app.vectorstore.memory import memory_manager
+
+            if memory_manager.remove_memory(workspace_id):
+                removed += 1
+        except Exception as memory_error:  # pragma: no cover - best effort
+            logger.debug(
+                "Clearing conversation memory failed (workspace={}): {}",
+                workspace_id,
+                memory_error,
             )
 
         # Scalars pointing at this workspace: leaving them set would make the

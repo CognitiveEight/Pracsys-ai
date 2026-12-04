@@ -158,16 +158,21 @@ class MemoryManager:
 
         return self._memories[workspace_id]
 
-    def remove_memory(self, workspace_id: str) -> None:
+    def remove_memory(self, workspace_id: str) -> bool:
         """
         Remove memory for a workspace.
 
         Args:
             workspace_id: Workspace identifier
+
+        Returns:
+            True when a memory was held and removed.
         """
         if workspace_id in self._memories:
             del self._memories[workspace_id]
             logger.info("Removed memory for workspace: {}", workspace_id)
+            return True
+        return False
 
     def clear_all(self) -> None:
         """Clear all memories."""

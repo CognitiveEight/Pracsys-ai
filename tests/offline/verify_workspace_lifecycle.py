@@ -9,8 +9,9 @@ Covers the fixes in a6f1e6b and 13ee4f9:
   * purge: ``purgeAfter`` is absolute; a due purge runs at once; a duplicate
     ``requestId`` is swallowed; live traffic revokes it; persistence is blocked
     FIRST; the memory sweep takes per-workspace and ``"<ws>:"`` keys but never
-    ``_pending_purges`` mid-run nor ``_run_epochs``; the case's running work is
-    cancelled and fenced (epoch raised); failures retry and, when every attempt
+    ``_pending_purges`` mid-run nor ``_run_epochs``; module-level caches (the
+    citation attributor, conversation memory) are cleared by name (SIM-244);
+    the case's running work is cancelled and fenced (epoch raised); failures retry and, when every attempt
     fails, escalate (critical log + ``workspace_purge_failed`` audit); buffered
     chat replies of the case are dropped;
   * transfer: invalid payload logs no values; the re-emit task is tracked and
@@ -74,12 +75,15 @@ from pydantic import ValidationError  # noqa: E402
 from app.langgraph.integration import workspace_role_integration  # noqa: E402
 from app.observability.audit import audit_logger  # noqa: E402
 from app.processing.document_processor import document_processor  # noqa: E402
+from app.rag import attribution as ATTR  # noqa: E402
 from app.socket.events import event_handler as H  # noqa: E402
 from app.socket.handlers import run_control as RC  # noqa: E402
 from app.socket.handlers import workspace_events as WE  # noqa: E402
 from app.socket.handlers import workspace_purge as WP  # noqa: E402
 from app.socket.schemas import CaseLawDocumentRequest  # noqa: E402
+from app.storage import draft_files  # noqa: E402
 from app.utils.redact import validation_fields  # noqa: E402
+from app.vectorstore.memory import memory_manager  # noqa: E402
 from app.vectorstore.qdrant import vector_store  # noqa: E402
 from app.workspace import participants as P  # noqa: E402
 from app.workspace.context import context_manager  # noqa: E402
@@ -194,6 +198,8 @@ def _batch(ids):
 class _DeleteControl:
     fail_times = 0  # how many delete_workspace calls raise before succeeding
     calls = 0
+    draft_fail_times = 0  # how many draft-file deletes raise before succeeding
+    draft_calls = 0
 
 
 DELETE = _DeleteControl()
@@ -248,6 +254,15 @@ def _install_stubs():
     vector_store.get_workspace_role = _get_role
     vector_store.upsert_workspace_role = _upsert_role
     workspace_manager.delete_workspace = _wm_delete_workspace
+
+    def _delete_draft_files(workspace_id):
+        ORDER.append(("draft_files_delete", workspace_id))
+        DELETE.draft_calls += 1
+        if DELETE.draft_fail_times:
+            DELETE.draft_fail_times -= 1
+            raise RuntimeError("simulated draft storage outage")
+        return 2
+    draft_files.delete_workspace_draft_files = _delete_draft_files
 
     real_block = WP.block_workspace_persistence
 
@@ -318,6 +333,8 @@ def _reset(*workspaces):
     ORDER.clear()
     DELETE.fail_times = 0
     DELETE.calls = 0
+    DELETE.draft_fail_times = 0
+    DELETE.draft_calls = 0
     SOCKET.fail_chats.clear()
     for ws in workspaces:
         WP.allow_workspace_persistence(ws)
@@ -423,6 +440,13 @@ async def check_purge():
     H._role_cache_by_user_workspace[f"{other}:{OWNER}"] = "RESPONDENT"
     H._recovered_workspaces.add(ws)
     H._recovered_workspaces.add(other)
+    # Module-level caches the self.__dict__ sweep cannot reach (SIM-244): the
+    # panel-citation attributor holds the case's evidence passages, and the
+    # legacy conversation memory holds chat text.
+    ATTR._cache[ws] = (time.time(), 1, object())
+    ATTR._cache[other] = (time.time(), 1, object())
+    memory_manager.get_memory(ws)
+    memory_manager.get_memory(other)
     H._pending_ai_responses["chat_purged"] = {"chatId": "chat_purged", "workspaceId": ws}
     H._pending_ai_responses["chat_kept"] = {"chatId": "chat_kept", "workspaceId": other}
     H._arm_reconnect_reemit(ws, OWNER)
@@ -452,6 +476,13 @@ async def check_purge():
     H._register_run_task(ws, running)
     await asyncio.sleep(0)
 
+    # SIM-239 (and SIM-244): the module-level attribution cache holds the
+    # case's evidence passages; draft sources fill it on every drafting turn.
+    from app.rag import attribution as _attribution
+
+    _attribution._cache[ws] = (time.time(), 1, object())
+    _attribution._cache[other] = (time.time(), 1, object())
+
     await H._purge_workspace(workspace_id=ws, request_id="wd_x", user_id=OWNER)
 
     stages = [s[0] for s in ORDER if s[1] == ws]
@@ -460,6 +491,13 @@ async def check_purge():
           < stages.index("vector_delete"), detail=str(stages))
     check("persistence was already blocked when the running work was cancelled",
           seen["blocked_at_cancel"] is True)
+    check("the purge deletes the case's draft Word files after the vector delete (SIM-211)",
+          "draft_files_delete" in stages
+          and stages.index("vector_delete") < stages.index("draft_files_delete"),
+          detail=str(stages))
+    purged_audit = _audits("workspace_purged", ws)
+    check("the purge audit records how many draft files were deleted",
+          bool(purged_audit) and purged_audit[-1].get("draft_files_deleted") == 2)
     check("the case's running registered task is cancelled (bug 2)", running.cancelled())
     check("the stop fence is raised: epoch incremented and NOT swept (bug 2)",
           H._run_epochs.get(ws) == epoch_before + 1,
@@ -468,10 +506,21 @@ async def check_purge():
           seen["late_emit"] is False and "case_laws" not in _features_emitted(ws))
     check("sweep drops the per-workspace dict entry",
           ws not in H._workspace_strategy_payload)
+    check("the purge drops the workspace's attribution cache entry (SIM-239)",
+          ws not in _attribution._cache and other in _attribution._cache)
+    # `other` stays cached: the SIM-244 check below needs it, then clears it.
     check("sweep drops '<ws>:'-prefixed composite keys",
           f"{ws}:{OWNER}" not in H._role_cache_by_user_workspace)
     check("sweep drops the workspace from per-workspace sets",
           ws not in H._recovered_workspaces)
+    check("the purge drops the case's cached citation attributor (SIM-244)",
+          ws not in ATTR._cache)
+    check("the purge drops the case's conversation memory (SIM-244)",
+          ws not in memory_manager._memories)
+    check("another workspace's attributor and memory survive the purge (SIM-244)",
+          other in ATTR._cache and other in memory_manager._memories)
+    ATTR.forget_workspace(other)
+    memory_manager.remove_memory(other)
     check("another workspace's entries survive the sweep",
           other in H._workspace_strategy_payload
           and f"{other}:{OWNER}" in H._role_cache_by_user_workspace
@@ -500,6 +549,21 @@ async def check_purge():
         check("a failed purge attempt is retried and then completes",
               ws in H._purged_workspaces and DELETE.calls == 2,
               detail=f"calls={DELETE.calls}")
+
+        # 1f'. A draft-file storage error fails the attempt (SIM-211 AC-6):
+        #      the purge is not reported done, and the retry completes it.
+        ws = _ws("purge_draft_retry")
+        _reset(ws)
+        DELETE.draft_fail_times = 1
+        await H.handle("workspace_deleted", _deleted(
+            ws, purge_after=_iso(datetime.now(timezone.utc) - timedelta(seconds=1))))
+        await _until(lambda: ws in H._purged_workspaces)
+        check("a draft-file storage error fails the purge attempt, which is retried "
+              "and then completes (SIM-211)",
+              ws in H._purged_workspaces and DELETE.draft_calls == 2
+              and len(_audits("workspace_purged", ws)) == 1
+              and not _audits("workspace_purge_failed", ws),
+              detail=f"draft_calls={DELETE.draft_calls}")
 
         # 1g. Every attempt fails: critical + workspace_purge_failed.
         ws = _ws("purge_fail")

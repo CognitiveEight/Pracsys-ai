@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 # ============================================================================
@@ -617,6 +618,263 @@ class AnalysisDocxGenerateRequestPayload(BaseModel):
     timestamp: Optional[str] = None
 
 
+#: Largest draft text a draft_file_build_request may carry (characters). A
+#: long pleading is a few hundred thousand; anything past this is refused as
+#: ``invalid_request`` rather than rendered.
+DRAFT_DOCX_BUILD_MAX_CONTENT_CHARS = 2_000_000
+
+
+class DraftDocxBuildRequestPayload(BaseModel):
+    """
+    Payload for draft_file_build_request (Server -> AI, SIM-216).
+
+    Build a Word file from draft text the backend already holds: "Rebuild Word
+    file" (``purpose: rebuild``), and the first Word file of a draft saved
+    before the AI produced one (``purpose: first_file``). ``content`` is
+    Markdown, or HTML from the in-app editor. ``formatLayout`` is the SIM-217
+    shape (letterhead images as 1-hour signed links), or null. Answered by
+    ``draft_file_build_response``, always. ``title`` and ``content`` are case
+    content: never logged.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str = Field(min_length=1)
+    purpose: Optional[str] = None  # "rebuild" | "first_file"; logged as an enum only
+    workspaceId: str = Field(min_length=1)
+    userId: str = Field(min_length=1)  # the case owner
+    draftId: str = Field(min_length=1)
+    content: str = Field(max_length=DRAFT_DOCX_BUILD_MAX_CONTENT_CHARS)
+    format: Literal["markdown", "html"]
+    formatLayout: Optional[Any] = None
+    # Not in the backend's contract; read when present. Without a title the
+    # standard layout is inferred from the draft's own first heading.
+    title: Optional[str] = None
+    templateId: Optional[str] = None
+    templateVersion: Optional[int] = None
+    templateScope: Optional[str] = None
+    timestamp: Optional[str] = None
+
+    @field_validator("requestId", "workspaceId", "userId", "draftId", mode="before")
+    @classmethod
+    def _strip_ids(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _lower_format(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class DraftDocxBuildResponsePayload(BaseModel):
+    """
+    Payload for draft_file_build_response (AI -> Server, SIM-216).
+
+    ``errorCode`` only when ``status`` is ``error`` (a short code, never text
+    or a URL); ``downloadUrl`` only when it is ``ok`` (a short-lived hand-off
+    link under ``drafts/<workspaceId>/`` the backend copies at once).
+    ``placeholderCount`` and ``metadata`` (the usual cost block, only when a
+    model was called) are additive extras the backend may ignore.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str
+    workspaceId: Optional[str] = None
+    draftId: Optional[str] = None
+    status: Literal["ok", "error"]
+    downloadUrl: Optional[str] = None
+    errorCode: Optional[
+        Literal[
+            "invalid_request",
+            "empty_content",
+            "render_failed",
+            "upload_failed",
+            "timeout",
+        ]
+    ] = None
+    placeholderCount: Optional[int] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+#: Largest inline draft text one side of a draft_compare_request may carry
+#: (characters; the validation cap on raw input). The compare cap after
+#: conversion is ``settings.draft_compare_max_chars``.
+DRAFT_COMPARE_MAX_INLINE_CHARS = DRAFT_DOCX_BUILD_MAX_CONTENT_CHARS
+
+
+class DraftCompareSide(BaseModel):
+    """
+    One version in a draft_compare_request (SIM-229).
+
+    Exactly one of ``url`` (a short-lived signed link to the stored .docx,
+    with its ``sha256``) and ``content`` (inline Markdown, or HTML from the
+    in-app editor). ``url`` is read once and never stored or logged raw;
+    ``content`` is case content and never logged.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: int = Field(ge=0)
+    url: Optional[str] = None
+    sha256: Optional[str] = None
+    content: Optional[str] = Field(default=None, max_length=DRAFT_COMPARE_MAX_INLINE_CHARS)
+    format: Literal["markdown", "html"] = "markdown"
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _no_bool_version(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("version must be an integer")
+        return value
+
+    @field_validator("url", "sha256", mode="before")
+    @classmethod
+    def _strip(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _lower_format(cls, value: Any) -> Any:
+        if value is None:
+            return "markdown"
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "DraftCompareSide":
+        has_url = bool(self.url)
+        has_content = self.content is not None
+        if has_url == has_content:
+            raise ValueError("exactly one of url and content is required")
+        if has_url and not self.sha256:
+            raise ValueError("sha256 is required with url")
+        return self
+
+    @property
+    def source(self) -> str:
+        """``url`` or ``inline``; safe to log."""
+        return "url" if self.url else "inline"
+
+
+class DraftCompareRequestPayload(BaseModel):
+    """
+    Payload for draft_compare_request (Server -> AI, SIM-229).
+
+    Compare two saved versions of a draft: ``left`` is the older/base
+    version, ``right`` the newer. ``summarize`` (default true) asks for the AI
+    summary of the changes. Answered by ``draft_compare_response``, always.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str = Field(min_length=1)
+    workspaceId: str = Field(min_length=1)
+    userId: str = Field(min_length=1)  # the case owner
+    draftId: str = Field(min_length=1)
+    left: DraftCompareSide
+    right: DraftCompareSide
+    summarize: bool = True
+    timestamp: Optional[str] = None
+
+    @field_validator("requestId", "workspaceId", "userId", "draftId", mode="before")
+    @classmethod
+    def _strip_ids(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class CompareSpan(BaseModel):
+    """A run of words in a changed block: ``equal``/``delete`` on the left,
+    ``equal``/``insert`` on the right."""
+
+    text: str
+    op: Literal["equal", "delete", "insert"]
+
+
+class CompareBlock(BaseModel):
+    """One aligned block of a draft comparison (SIM-229)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    kind: Literal["equal", "changed", "inserted", "deleted"]
+    blockType: Literal["heading", "para", "bullet", "number", "table"]
+    level: Optional[int] = None
+    leftMarker: Optional[str] = None
+    rightMarker: Optional[str] = None
+    left: Optional[str] = None
+    right: Optional[str] = None
+    leftSpans: Optional[List[CompareSpan]] = None
+    rightSpans: Optional[List[CompareSpan]] = None
+
+
+class CompareStats(BaseModel):
+    """Counts for a draft comparison (SIM-229)."""
+
+    insertedBlocks: int = 0
+    deletedBlocks: int = 0
+    changedBlocks: int = 0
+    unchangedBlocks: int = 0
+    insertedWords: int = 0
+    deletedWords: int = 0
+
+
+class CompareMaterialChange(BaseModel):
+    """One legally material change named by the summary; cites ``blocks``."""
+
+    blockIndex: int
+    category: Literal[
+        "parties", "amounts", "dates", "reliefs", "clause_added", "clause_removed", "other"
+    ]
+    description: str
+
+
+class CompareSummary(BaseModel):
+    """The AI summary of a comparison (validated; adds no facts)."""
+
+    overview: str = ""
+    materialChanges: List[CompareMaterialChange] = Field(default_factory=list)
+
+
+class DraftCompareResponsePayload(BaseModel):
+    """
+    Payload for draft_compare_response (AI -> Server, SIM-229).
+
+    ``errorCode`` / ``errorSide`` only when ``status`` is ``error`` (short
+    codes, never text or a URL). ``blocks``, ``stats`` and ``summaryStatus``
+    only when it is ``ok``; ``summary`` when ``summaryStatus`` is ``ok`` or
+    ``partial``. ``metadata`` (the usual cost block) only when a model was
+    called.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    requestId: str
+    workspaceId: Optional[str] = None
+    draftId: Optional[str] = None
+    status: Literal["ok", "error"]
+    errorCode: Optional[
+        Literal[
+            "invalid_request",
+            "base_unreadable",
+            "digest_mismatch",
+            "too_large",
+            "timeout",
+            "compare_failed",
+        ]
+    ] = None
+    errorSide: Optional[Literal["left", "right"]] = None
+    leftVersion: Optional[int] = None
+    rightVersion: Optional[int] = None
+    blocks: Optional[List[CompareBlock]] = None
+    stats: Optional[CompareStats] = None
+    summaryStatus: Optional[
+        Literal["ok", "partial", "failed", "no_changes", "not_requested", "disabled"]
+    ] = None
+    summary: Optional[CompareSummary] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
 class ConversationHistoryItem(BaseModel):
     """Schema for conversation history item."""
 
@@ -650,6 +908,110 @@ class ChatAskedBy(BaseModel):
     name: Optional[str] = None
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+
+class LatestDraftVersion(BaseModel):
+    """
+    ``user_message_request.latestVersion`` (SIM-219): the backend's latest
+    stored .docx of the draft being revised.
+
+    ``url`` is a 15-minute signed link, read once and never stored or logged
+    raw. ``openChanges`` is the backend's own open-changes flag (SIM-215); it
+    is read loosely (bool, count or list) because only "any open" matters.
+    ``sha256`` is the file's digest, checked against the downloaded bytes.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: Optional[int] = None
+    url: Optional[str] = None
+    expiresAt: Optional[str] = None
+    openChanges: Optional[Any] = None
+    sha256: Optional[str] = None
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _int_version(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return value if isinstance(value, int) else None
+
+    @field_validator("expiresAt", mode="before")
+    @classmethod
+    def _str_expiry(cls, value: Any) -> Any:
+        return None if value is None else str(value)
+
+    @property
+    def has_open_changes(self) -> bool:
+        """True when the backend says the version has open changes."""
+        value = self.openChanges
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value > 0
+        if isinstance(value, (list, tuple, dict)):
+            return len(value) > 0
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "yes", "1")
+        return False
+
+
+class AdvocatePayload(BaseModel):
+    """SIM-237: one advocate from the firm's advocate directory.
+
+    Rides on ``user_message_request`` (``DRAFTING_ASSISTANT`` only) as an
+    entry of ``advocatesOnRecord`` / ``advocateDirectory`` or as
+    ``assistingAdvocate``. Personal data: never logged, never stored by the AI
+    service outside the draft. Values are read loosely (a number becomes a
+    string, anything else is dropped); the drafting agent validates and caps
+    them again (``app.processing.advocate_fill.context_from_request``).
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    advocateId: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("advocateId", "advocate_id")
+    )
+    name: Optional[str] = None
+    enrolmentNumber: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "enrolmentNumber", "enrollmentNumber", "enrolment_number", "enrollment_number"
+        ),
+    )
+    barCouncilState: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("barCouncilState", "bar_council_state")
+    )
+    designation: Optional[str] = None
+    mobile: Optional[str] = None
+    email: Optional[str] = None
+    chamberAddress: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("chamberAddress", "chamber_address")
+    )
+
+    @field_validator(
+        "advocateId", "name", "enrolmentNumber", "barCouncilState", "designation",
+        "mobile", "email", "chamberAddress", mode="before",
+    )
+    @classmethod
+    def _loose_str(cls, value: Any) -> Any:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return str(value)
+        return value if isinstance(value, str) else None
+
+
+def _advocate_entries(value: Any) -> Any:
+    """A list of advocate objects; anything else (or a bad entry) is dropped,
+    so one malformed entry never fails the whole user_message_request."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [v for v in value if isinstance(v, (dict, AdvocatePayload))]
 
 
 class UserMessageRequestPayload(BaseModel):
@@ -733,13 +1095,70 @@ class UserMessageRequestPayload(BaseModel):
         default=None,
         validation_alias=AliasChoices("draftMode", "draft_mode"),
     )
-    # Optional layout hint sent by the frontend (reserved). Parsed and threaded
-    # through to the drafting agent for future layout-aware rendering; not yet
-    # consumed. Shape is frontend-defined — kept opaque here.
+    # The lawyer's chosen court / letterhead format ({id, name, type,
+    # formatting}). Applied to the draft's Word file (SIM-217,
+    # app/processing/draft_format.py). Kept opaque: the formatter reads only
+    # the keys it knows and reports the rest.
     formatLayout: Optional[Any] = Field(
         default=None,
         validation_alias=AliasChoices("formatLayout", "format_layout"),
     )
+    # SIM-219: revise the backend's latest stored version, not the AI's own
+    # copy. `draftId` is echoed in draftDocument.draftId. The backend sends
+    # `latestVersion` {version, url, expiresAt, openChanges, sha256}: `url` is
+    # a 15-minute link to that version's .docx, read once and never stored.
+    # `baseDocumentUrl` / `baseVersion` are the earlier proposed names, still
+    # read when `latestVersion` is absent. Without either a turn behaves as
+    # before.
+    draftId: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("draftId", "draft_id"),
+    )
+    latestVersion: Optional[LatestDraftVersion] = Field(
+        default=None,
+        validation_alias=AliasChoices("latestVersion", "latest_version"),
+    )
+    baseVersion: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("baseVersion", "base_version"),
+    )
+    baseDocumentUrl: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("baseDocumentUrl", "base_document_url"),
+    )
+    # Backend draft-origin record; only `draftOrigin.formatLayout` is read, as
+    # a fallback when the top-level `formatLayout` is absent. Opaque.
+    draftOrigin: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("draftOrigin", "draft_origin"),
+    )
+    # SIM-237 (additive, DRAFTING_ASSISTANT only): the case's ordered advocates
+    # on record (entry 1 is the main lawyer; same list for every asker), the
+    # owner's firm directory (sent only while the case has no list), and the
+    # sender's own linked directory entry (junior slots only). Personal data:
+    # never logged or copied into case_context.
+    advocatesOnRecord: Optional[List[AdvocatePayload]] = Field(
+        default=None,
+        validation_alias=AliasChoices("advocatesOnRecord", "advocates_on_record"),
+    )
+    advocateDirectory: Optional[List[AdvocatePayload]] = Field(
+        default=None,
+        validation_alias=AliasChoices("advocateDirectory", "advocate_directory"),
+    )
+    assistingAdvocate: Optional[AdvocatePayload] = Field(
+        default=None,
+        validation_alias=AliasChoices("assistingAdvocate", "assisting_advocate"),
+    )
+
+    @field_validator("advocatesOnRecord", "advocateDirectory", mode="before")
+    @classmethod
+    def _advocate_lists(cls, value: Any) -> Any:
+        return _advocate_entries(value)
+
+    @field_validator("assistingAdvocate", mode="before")
+    @classmethod
+    def _assisting_advocate(cls, value: Any) -> Any:
+        return value if isinstance(value, (dict, AdvocatePayload)) else None
 
 
 # ============================================================================
@@ -1046,6 +1465,85 @@ class DraftDocumentPayload(BaseModel):
     # Public HTTPS URL to the generated .docx blob uploaded to GCS.
     # Absent when DOCX generation or upload failed — markdown still ships.
     downloadUrl: Optional[str] = None
+    # SIM-202 (additive). "ready" when downloadUrl carries the AI-built Word
+    # file (serve it as-is), "failed" when no file could be produced.
+    docxStatus: Optional[Literal["ready", "failed"]] = None
+    # Distinct <Label> fill-ins still left in the draft for the lawyer.
+    placeholderCount: Optional[int] = None
+    # SIM-219 (additive). Echo of the request's draftId, and the backend
+    # version this draft was built from (absent for a first draft).
+    draftId: Optional[str] = None
+    baseVersion: Optional[int] = None
+    # SIM-220 (additive). True when downloadUrl is the lawyer's own file with
+    # the AI's edits as Word tracked changes; absent for a clean file.
+    trackedChanges: Optional[bool] = None
+
+
+class DraftRefusal(BaseModel):
+    """SIM-219: sent instead of ``draftDocument`` when the AI would not revise
+    the backend's latest version. No model was called for the turn.
+
+    ``open_changes``: the file has tracked changes or comments (counts given).
+    ``base_unreadable``: the link failed, expired, or is not a valid .docx.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    code: Literal["open_changes", "base_unreadable"]
+    trackedChanges: Optional[int] = None
+    comments: Optional[int] = None
+
+
+class DraftReviewSuggestion(BaseModel):
+    """SIM-230: one item of ``draftReview``: something still needed in the draft.
+
+    ``applyInstruction`` is sent back by the frontend as the next chat
+    message; the existing revision path applies it. Absent for a ``view``
+    collaborator. ``source`` is ``check`` (free check) or ``ai``.
+
+    SIM-238 widens ``citation`` (no shape change): besides the low
+    correspondence item, it carries the citation check's items (judgment not
+    found or misnamed, section not in the act, repealed or superseded act;
+    high, medium or low; the grouped "could not be checked" item has no
+    ``applyInstruction``).
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str
+    category: Literal[
+        "placeholder", "missing_section", "missing_field", "citation", "totals",
+        "standard_part", "legal_requisite", "missing_fact", "annexure",
+        "consistency", "formatting", "unsourced_fact",
+    ]
+    severity: Literal["high", "medium", "low"]
+    title: str = Field(..., max_length=120)
+    detail: str = Field(..., max_length=600)
+    location: Optional[str] = Field(default=None, max_length=120)
+    applyInstruction: Optional[str] = Field(default=None, max_length=400)
+    source: Literal["check", "ai"]
+
+
+class DraftReview(BaseModel):
+    """SIM-230 (additive): review of the draft version on ``draftDocument``.
+
+    ``status`` is ``complete`` when the AI review ran, ``partial`` when only
+    the free checks did. ``score`` (0-100) is computed in code from the
+    suggestions: 100 minus 15 per high, 7 per medium, 3 per low item.
+
+    ``inDocument`` (SIM-234, additive): ``true`` only when the Word file
+    behind ``draftDocument.downloadUrl`` carries these suggestions as
+    comments by "SimplerToday AI"; absent otherwise. The frontend then shows
+    a one-line pointer to the editor instead of the card.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    version: int
+    status: Literal["complete", "partial"]
+    score: int = Field(..., ge=0, le=100)
+    suggestions: List[DraftReviewSuggestion] = Field(default_factory=list)
+    inDocument: Optional[bool] = None
 
 
 class Citation(BaseModel):
@@ -1091,6 +1589,30 @@ class Citation(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
 
+class DraftFactSource(BaseModel):
+    """SIM-239 (additive): one date or amount occurrence of ``draftDocument``.
+
+    ``text`` is ``draftDocument.content[start:end]`` (offsets in Unicode code
+    points; equal to JS UTF-16 offsets for English drafts). ``value`` is the
+    normalised fact: ISO ``YYYY-MM-DD``, or a decimal rupee string
+    (``"500000"``, ``"1250.50"``). ``status``: ``found`` (``source`` names the
+    case document, page or sheet/row or audio timestamp, and a verbatim
+    quote), ``provided`` (the lawyer gave it in the drafting chat) or
+    ``not_found``. Matched in code; no model call.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    id: str
+    kind: Literal["date", "amount"]
+    text: str = Field(..., max_length=80)
+    start: int = Field(..., ge=0)
+    end: int = Field(..., ge=0)
+    value: str
+    status: Literal["found", "provided", "not_found"]
+    source: Optional[Citation] = None
+
+
 class AIResponsePayload(BaseModel):
     """
     Schema for ai_response event (AI_Maverick → Server).
@@ -1127,6 +1649,21 @@ class AIResponsePayload(BaseModel):
     ] = None
     openQuestions: Optional[List[DraftOpenQuestion]] = None
     draftDocument: Optional[DraftDocumentPayload] = None
+    # SIM-219: present instead of draftDocument when a revision was refused.
+    draftRefusal: Optional[DraftRefusal] = None
+    # SIM-230 (additive): review of draftDocument's version. Absent when the
+    # feature is off, without draftDocument, and on a draftRefusal turn.
+    draftReview: Optional[DraftReview] = None
+    # SIM-239 (additive): one entry per date/amount occurrence of
+    # draftDocument's version. Absent when the feature is off, without
+    # draftDocument, on a draftRefusal, for a non-English draft, without
+    # stored evidence, on a timeout or error; [] when the draft states none.
+    draftSources: Optional[List[DraftFactSource]] = None
+    # SIM-237 (additive): the directory ids the lawyer picked in chat for
+    # "Which advocate(s) should appear on this draft?", in the order given.
+    # Only on the turn the pick was mapped, and only when the asker may edit
+    # the case. The backend saves it as the case's list only if none is set.
+    advocatesOnRecordSelected: Optional[List[str]] = None
 
     class Config:
         populate_by_name = True

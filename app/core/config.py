@@ -372,6 +372,116 @@ class Settings(BaseSettings):
     # so the two pipelines can have independent retention / IAM policies
     # (drafts are public-read; audio uploads are private + ephemeral).
     gcs_docx_bucket_name: Optional[str] = None
+    # SIM-211: how long a draft .docx link works. The backend copies the file
+    # into its own storage as soon as the draft arrives, so the link only has
+    # to outlive that copy; matches the backend's GCS_SIGNED_URL_TTL_MINUTES (15). Never set
+    # this to years: a signed link cannot be revoked.
+    draft_docx_link_ttl_seconds: int = 900
+
+    # SIM-202: clean up the model's draft Markdown (tables, placeholders,
+    # headings, rules) before it is stored, emitted or exported, and check
+    # that a filled template kept the draft's tables and sections. False is
+    # the rollback switch.
+    draft_markdown_normalize: bool = True
+    # SIM-203 template fidelity. TEMPLATE_FILL_V2: write drafts INTO the
+    # template paragraph by paragraph (falls back to the llm_diff chain).
+    # TEMPLATE_FIDELITY_INGEST: rebuild PDF/scan/photo templates as a clean,
+    # editable .docx from their measured format (falls back to pdf2docx).
+    # TEMPLATE_SCAN_VISION: one routed Gemini vision call per scanned page
+    # for tables and font family (paid; off = measured styles only).
+    # SIM-209: a wrong table total is flagged in the draft ("<check total: X>");
+    # true replaces it with the computed figure instead.
+    draft_totals_fix: bool = False
+    template_fill_v2: bool = False
+    template_fidelity_ingest: bool = False
+    template_scan_vision: bool = True
+    # SIM-228: convert a legacy .doc template to .docx with LibreOffice at
+    # ingest, so it gets a Word skeleton and structured text like a .docx.
+    # Needs `soffice` on PATH (the image installs libreoffice-writer-nogui);
+    # without it, or on failure, the .doc keeps today's text-only handling.
+    template_doc_convert_enabled: bool = True
+    template_doc_convert_timeout_seconds: int = 120
+    # SIM-211: how long a draft .docx link works. The backend copies the file
+    # into its own storage as soon as the draft arrives, so the link only has
+    # to outlive that copy; matches the backend's GCS_SIGNED_URL_TTL_MINUTES (15). Never set
+    # this to years: a signed link cannot be revoked.
+    draft_docx_link_ttl_seconds: int = 900
+    # SIM-216: cap on one draft_file_build_request (render + upload, and the
+    # template route's model call). Past it the backend is answered `timeout`.
+    draft_docx_build_timeout_seconds: int = 120
+    # SIM-219: the lawyer's latest draft .docx, read once per revision turn
+    # from the backend's short-lived link. Bounded so a slow or huge file
+    # cannot hold a drafting turn: past either limit the revision is refused
+    # as base_unreadable.
+    draft_base_download_timeout_seconds: float = 30.0
+    draft_base_max_bytes: int = 25 * 1024 * 1024
+    # SIM-229: comparing two saved draft versions (draft_compare_request).
+    # Each side is read with the two draft_base_* limits above; past the run
+    # cap the backend is answered `timeout`. Text over the per-side cap (after
+    # conversion) and an answer over the response cap are refused `too_large`.
+    draft_compare_timeout_seconds: int = 120
+    draft_compare_max_chars: int = 500_000
+    draft_compare_max_response_bytes: int = 900_000
+    # The optional AI summary of the changes: one metered model call over the
+    # changed blocks only (route key draft_compare_summary). Off: the diff is
+    # still answered, with summaryStatus "disabled".
+    draft_compare_summary_enabled: bool = True
+    draft_compare_summary_max_chars: int = 60_000
+    draft_compare_summary_timeout_seconds: int = 60
+    # SIM-220: return a revision as the lawyer's own file with the AI's edits
+    # written as Word tracked changes (author "SimplerToday AI", the shared
+    # contract name AI_AUTHOR in docx_review_state; SIM-234). Off: the
+    # SIM-219 clean rebuild. A revision that changes more than the ratio of
+    # the base's blocks (changed or removed / all) comes as a clean file.
+    draft_revisions_as_tracked_changes: bool = False
+    draft_tracked_changes_max_changed_ratio: float = 0.4
+    # SIM-245: a revision of a draft whose latest version has pending tracked
+    # changes or lawyer comments no longer refuses. The changes are accepted
+    # first, every non-AI comment (replies included) is kept in the delivered
+    # file, and the reply says how many changes were accepted. False restores
+    # the SIM-219 `open_changes` refusal. Deploy the backend guard change
+    # (no DRAFT_HAS_OPEN_CHANGES) first, then this.
+    draft_revise_with_pending_changes_enabled: bool = True
+    # SIM-230: a review after every delivered draft (free checks plus one
+    # routed model call, task "draft_review") returned as ai_response.draftReview.
+    # ENABLED=false removes the field; AI_ENABLED=false keeps the free checks
+    # only (no model call). The model call is bounded by the timeout; past it
+    # the review falls back to the free checks (status "partial").
+    draft_review_enabled: bool = True
+    draft_review_ai_enabled: bool = True
+    draft_review_timeout_seconds: float = 45.0
+    # SIM-234: write the review into the delivered .docx as Word comments by
+    # "SimplerToday AI" (one per suggestion, one per unfilled placeholder;
+    # draftReview.inDocument=true when placed). The file is uploaded once,
+    # after the review. Keep false until the backend's open-changes scanner
+    # exempts AI comments in that environment, or every revision is refused.
+    draft_review_docx_comments_enabled: bool = False
+    # SIM-239: link each date and amount of a delivered English draft to the
+    # case document that states it (ai_response.draftSources), deterministic
+    # (no model call), bounded by the timeout. Not-found facts add one
+    # "unsourced_fact" review item. DOCX_COMMENTS also writes them into the
+    # Word file, only when SIM-234's comments flag is on too.
+    draft_sources_enabled: bool = False
+    draft_sources_timeout_seconds: float = 8.0
+    draft_sources_docx_comments_enabled: bool = False
+    # SIM-238: check every judgment citation (Indian Kanoon, then Vertex AI
+    # Search) and statute section (the statutory register) of a delivered
+    # English draft; problems become "citation" review items. Runs alongside
+    # the AI review layer, bounded by its own timeout. Only the citation
+    # string leaves the service, never a case name. Indian Kanoon requests are
+    # rate limited process-wide (min interval, max concurrency). MODEL_EXTRACT
+    # adds one metered model call (task "draft_citation_extract") that points
+    # at citations the patterns missed (verbatim text only).
+    draft_citation_check_enabled: bool = False
+    draft_citation_check_timeout_seconds: float = 20.0
+    draft_citation_kanoon_min_interval_seconds: float = 1.0
+    draft_citation_kanoon_max_concurrency: int = 2
+    draft_citation_model_extract_enabled: bool = False
+    # SIM-237: fill advocate placeholders from the case's advocates on record
+    # (user_message_request.advocatesOnRecord / advocateDirectory /
+    # assistingAdvocate), ask once when the case has no list, and mask the
+    # values in every later prompt. Off: every helper is the identity.
+    advocate_profile_fill_enabled: bool = True
     chirp_region: str = "us"  # Speech-to-Text V2 regional endpoint (us / eu / asia)
     audio_languages: str = (
         "en-IN,hi-IN"  # Comma-separated language codes (Chirp 3 diarization-supported)

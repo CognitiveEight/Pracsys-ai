@@ -30,6 +30,8 @@ from app.socket.auth import (
 from app.socket.backend_events import (
     AI_HEARTBEAT_PING,
     AI_HEARTBEAT_PONG,
+    DRAFT_COMPARE_REQUEST,
+    DRAFT_DOCX_BUILD_REQUEST,
     KB_DOCUMENT_ADDED,
     KB_DOCUMENT_DELETED,
     KB_SYNC,
@@ -767,6 +769,22 @@ class SocketClient:
             AI returns processed document text via analysis_docx_generate_response.
             """
             await event_handler.handle("analysis_docx_generate_request", data)
+
+        @self.sio.on(DRAFT_DOCX_BUILD_REQUEST)
+        async def draft_file_build_request(data):
+            """
+            Server → AI: build a Word file from a stored draft's text (SIM-216).
+            Always answered with draft_file_build_response.
+            """
+            await event_handler.handle(DRAFT_DOCX_BUILD_REQUEST, data)
+
+        @self.sio.on(DRAFT_COMPARE_REQUEST)
+        async def draft_compare_request(data):
+            """
+            Server → AI: compare two saved versions of a draft (SIM-229).
+            Always answered with draft_compare_response.
+            """
+            await event_handler.handle(DRAFT_COMPARE_REQUEST, data)
 
         @self.sio.event
         async def request_blueprint_proposal(data):

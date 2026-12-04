@@ -26,12 +26,16 @@ The agent reuses:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import re
+import time
 from collections import OrderedDict
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -44,6 +48,7 @@ from app.prompts.drafting import (
     DRAFT_TRANSLATE_INSTRUCTION,
     DRAFTING_CHAT_INSTRUCTION,
     DRAFTING_ROUTER_INSTRUCTION,
+    PROFILE_TOKEN_INSTRUCTION,
     QUESTION_DEDUP_INSTRUCTION,
     SUGGESTED_DRAFTS_INSTRUCTION,
     TEMPLATE_APPLICABILITY_INSTRUCTION,
@@ -75,6 +80,13 @@ from app.prompts.drafting import (
     infer_document_class,
 )
 from app.core.roles import DEFAULT_WORKSPACE_ROLE
+from app.processing import advocate_fill as adv
+from app.processing.draft_format import select_format_layout, without_image_links
+from app.processing.draft_markdown import (
+    count_placeholders,
+    normalization_enabled,
+    normalize_if_enabled,
+)
 from app.langgraph.template_store import GLOBAL_SCOPE, pin_template_version, version_pins
 
 
@@ -89,6 +101,14 @@ from app.langgraph.template_store import GLOBAL_SCOPE, pin_template_version, ver
 # Qdrant cache.
 DRAFTING_SESSION_CACHE_KIND = "drafting_session"
 
+# SIM-217: the lawyer's chosen court / letterhead format for the turn being
+# handled — the request's own, else the one stored in the drafting session.
+# Read by `_export_draft_docx`, so every render route (first draft, revision,
+# translation, finalize) applies it without each caller passing it through.
+_TURN_FORMAT_LAYOUT: contextvars.ContextVar[Optional[Dict[str, Any]]] = (
+    contextvars.ContextVar("drafting_turn_format_layout", default=None)
+)
+
 # How many characters of the extracted template body to read when
 # classifying the document type. Indian legal documents often spend the
 # first 1-2k chars on court header, addressee block, "REGISTERED A.D."
@@ -97,30 +117,202 @@ DRAFTING_SESSION_CACHE_KIND = "drafting_session"
 # appears AFTER that boiler-plate, so a generous window matters.
 _CLASSIFY_CONTENT_CHARS = 4000
 
-# DOCX export — public bucket prefix for generated drafts, private prefix
-# for the original template skeletons we retain so future drafts can
-# reuse the lawyer's formatting.
+# SIM-220: the lawyer's base .docx and the Markdown adopted from it, for the
+# current turn only (set by _adopt_revision_base, cleared when handle_turn
+# returns). Never stored in the session or Qdrant.
+_TURN_REVISION_BASE: ContextVar[Optional[Tuple[bytes, str]]] = ContextVar(
+    "drafting_turn_revision_base", default=None
+)
+
+
+class _PendingBase:
+    """SIM-245: what the turn's base needed before revising. ``source`` is the
+    accepted base the lawyer's comments are carried from (empty when it has
+    none); ``not_carried`` counts comments a failed carry left out. Turn-only
+    (``_TURN_PENDING_BASE``); never stored in the session or logged."""
+
+    __slots__ = ("accepted", "comments", "source", "not_carried")
+
+    def __init__(self, accepted: int, comments: int, source: bytes) -> None:
+        self.accepted = accepted
+        self.comments = comments
+        self.source = source
+        self.not_carried = 0
+
+
+_TURN_PENDING_BASE: ContextVar[Optional[_PendingBase]] = ContextVar(
+    "drafting_turn_pending_base", default=None
+)
+
+
+def pending_accepted_notice(count: int) -> str:
+    """SIM-245: the reply's count sentence (a count only, never content)."""
+    if count == 1:
+        return "1 pending change was accepted before revising."
+    return f"{count} pending changes were accepted before revising."
+
+
+def comments_not_carried_notice(count: int) -> str:
+    """SIM-245: said only when a comment could not be carried over."""
+    noun = "comment" if count == 1 else "comments"
+    return (
+        f"{count} {noun} from the previous version could not be added to this "
+        "file; the previous version in the history still has them."
+    )
+
+
+def _carry_comments_sync(source: bytes, data: bytes):
+    from app.processing.docx_lawyer_comments import carry_lawyer_comments
+
+    return carry_lawyer_comments(source, data)
+
+
+async def _with_lawyer_comments(data: bytes) -> bytes:
+    """SIM-245: ``data`` (the file about to be uploaded) with the lawyer's
+    comments of the turn's base, before SIM-234 adds the review's comments.
+    The identity when the base had none. One summary line, counts only."""
+    pending = _TURN_PENDING_BASE.get()
+    if pending is None or not pending.source or not data:
+        return data
+    from app.processing.docx_lawyer_comments import CARRY_FAILED
+
+    try:
+        res = await asyncio.to_thread(_carry_comments_sync, pending.source, data)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("draft_lawyer_comments failed: {}", type(exc).__name__)
+        pending.not_carried = pending.comments
+        return data
+    pending.not_carried = pending.comments if res.outcome == CARRY_FAILED else 0
+    logger.info(
+        "draft_lawyer_comments outcome={} comments={} kept={} reanchored={} fallback={} "
+        "with_thread={} added={} replies={}",
+        res.outcome,
+        res.comments or pending.comments,
+        res.kept,
+        res.reanchored,
+        res.fallback,
+        res.with_thread,
+        res.added,
+        res.replies,
+    )
+    return res.docx
+# SIM-237: the advocates of the current turn (validated request fields, the
+# list used, the session's pick). Set and reset in handle_turn; never stored.
+# Only the picked directory ids and one flag go into the drafting session.
+_TURN_ADVOCATES: ContextVar[Optional[adv.TurnAdvocates]] = ContextVar(
+    "drafting_turn_advocates", default=None
+)
+ADVOCATE_SELECTION_KEY = "advocates_on_record_selection"
+ADVOCATE_ASKED_KEY = "advocates_question_asked"
+
+
+def _advocate_fill_enabled() -> bool:
+    from app.core.config import settings
+
+    return bool(getattr(settings, "advocate_profile_fill_enabled", True))
+
+
+def _turn_advocate_ctx() -> Optional[adv.AdvocateContext]:
+    turn = _TURN_ADVOCATES.get()
+    return turn.ctx if turn is not None else None
+
+
+def _mask_turn(text: Optional[str]) -> Optional[str]:
+    """SIM-237: the turn's advocate values in ``text`` become fixed tokens."""
+    turn = _TURN_ADVOCATES.get()
+    if turn is None or turn.ctx is None or not text:
+        return text
+    started = time.perf_counter()
+    out, count = adv.mask_count(text, turn.ctx)
+    turn.masked += count
+    turn.ms += (time.perf_counter() - started) * 1000
+    return out
+
+
+def _unmask_turn(text: Optional[str]) -> Optional[str]:
+    """SIM-237: restore the turn's tokens in model output before it is kept."""
+    turn = _TURN_ADVOCATES.get()
+    if turn is None or turn.ctx is None or not text or "{{" not in text:
+        return text
+    out, count = adv.unmask_count(text, turn.ctx)
+    turn.stats.tokens_restored += count
+    return out
+
+
+def _mask_values(values: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A copy of ``values`` with every string value masked (gathered facts)."""
+    if not isinstance(values, dict):
+        return {}
+    if _turn_advocate_ctx() is None:
+        return values
+    return {k: _mask_turn(v) if isinstance(v, str) else v for k, v in values.items()}
+
+
+def _with_token_instruction(prompt: str) -> str:
+    """Add PROFILE_TOKEN_INSTRUCTION only when the prompt carries a token."""
+    if _turn_advocate_ctx() is None or not adv.has_token(prompt):
+        return prompt
+    return "{}\n\n{}".format(prompt, PROFILE_TOKEN_INSTRUCTION)
+
+
+def _advocate_review_kwargs(variables: Any) -> Dict[str, Any]:
+    """SIM-237: the review's ``profile_filled_keys``/``mask``/``unmask``, or
+    nothing (so the review call is unchanged without advocates)."""
+    ctx = _turn_advocate_ctx()
+    if ctx is None:
+        return {}
+    return {
+        "profile_filled_keys": adv.covered_variable_keys(variables or [], ctx),
+        "mask": lambda text: _mask_turn(text) or "",
+        "unmask": lambda text: _unmask_turn(text) or "",
+    }
+
+
+def _fill_advocates(markdown: str) -> str:
+    """SIM-237: restore tokens and fill advocate slots (identity without
+    advocates). Idempotent, so it runs again after every model pass."""
+    turn = _TURN_ADVOCATES.get()
+    if turn is None or turn.ctx is None or not markdown:
+        return markdown
+    started = time.perf_counter()
+    out, stats = adv.fill_markdown(markdown, turn.ctx)
+    turn.stats.add(stats)
+    turn.ms += (time.perf_counter() - started) * 1000
+    return out
+
+
+# Added to the revision prompt only when the result is delivered as tracked
+# changes: every character the model rewrites becomes a suggested change.
+TRACKED_REVISION_VERBATIM_INSTRUCTION = (
+    "TRACKED-CHANGES REVISION: your output is compared word by word with the "
+    "previous draft and every difference is shown to the lawyer as a "
+    "suggested change. Copy every paragraph, table cell and heading you are "
+    "not asked to change exactly, character for character (same wording, "
+    "punctuation, numbering and order). Change only what the request needs."
+)
+# Appended to the reply when a revision rewrote too much to be shown as
+# suggested changes (an intent change, a full redraft, a translation).
+TRACKED_FALLBACK_NOTICE = (
+    "This change rewrote most of the draft, so it comes as a new clean version "
+    "instead of suggested changes. The previous version is still in the history."
+)
+
+# DOCX export. Generated drafts are stored by app.storage.draft_files
+# (drafts/<workspaceId>/, SIM-211); this prefix holds the original template
+# skeletons we retain so future drafts can reuse the lawyer's formatting.
 _DOCX_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
-_TEMPLATE_GCS_PREFIX = "templates"
-_DRAFT_GCS_PREFIX = "draft"
-
-
-def _safe_filename(name: str, *, default: str = "draft") -> str:
-    """Slugify a draft title for safe inclusion in a GCS object key.
-
-    Rules (matches the convention used elsewhere in the platform):
-      - Spaces → ``_``.
-      - Any character outside ``[A-Za-z0-9._-]`` is stripped.
-      - Empty result falls back to ``default``.
-    """
-    name = (name or "").strip()
-    if not name:
-        return default
-    name = name.replace(" ", "_")
-    cleaned = re.sub(r"[^A-Za-z0-9._-]", "", name)
-    return cleaned or default
+# The drafts bucket is shared with the backend, which owns `templates/`,
+# `letterheads/`, `avatars/` and `audio/`. The AI's template skeletons live
+# under their own prefix so the two can never overwrite each other. Skeletons
+# saved earlier under `templates/` stay readable: each template stores its full
+# gs:// URI (`template_docx_gcs_uri`).
+_TEMPLATE_GCS_PREFIX = "ai-templates"
+# Photo/scan template uploads that the SIM-206 reader can rebuild as .docx.
+_TEMPLATE_IMAGE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp")
 
 
 def _is_missing_object_error(exc: Exception) -> bool:
@@ -504,6 +696,41 @@ def _filename_for_extraction(name: Optional[str], extension: Optional[str]) -> s
     return filename_for_extraction((name or "").strip() or "template", extension)
 
 
+def needs_doc_conversion(payload: Optional[Dict[str, Any]]) -> bool:
+    """SIM-228: a cached .doc template that has never been through conversion.
+
+    True only when a converter is installed, so a host without LibreOffice
+    does not re-ingest (and re-profile) the template on every sync.
+    """
+    return bool(
+        payload
+        and (payload.get("extension") or "").lower() == "doc"
+        and not payload.get("doc_conversion")
+        and _doc_converter_available()
+    )
+
+
+def _doc_converter_available() -> bool:
+    """SIM-228: .doc templates can be converted (enabled and soffice on PATH)."""
+    from app.core.config import settings as _s
+    from app.processing.doc_to_docx import is_available
+
+    return bool(getattr(_s, "template_doc_convert_enabled", True)) and is_available()
+
+
+async def _convert_doc_template(data: bytes) -> Optional[bytes]:
+    """SIM-228: .doc → .docx off the event loop; None on any failure."""
+    from app.processing.doc_to_docx import convert_doc_to_docx
+
+    try:
+        return await asyncio.to_thread(convert_doc_to_docx, data)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.opt(exception=exc).warning("doc template conversion raised")
+        return None
+
+
 def _template_skeleton_blob(
     user_id: str, template_id: str, scope: Optional[str], version: Any
 ) -> str:
@@ -517,8 +744,173 @@ def _template_skeleton_blob(
     return f"{_TEMPLATE_GCS_PREFIX}/{user_id}/{template_id}.docx"
 
 
+def _as_int(value: Any) -> Optional[int]:
+    """A backend version number, or None when absent or not a whole number."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value) if value is not None and str(value).strip() else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _first_heading(markdown: str) -> str:
+    """The text of a Markdown draft's first heading (title fallback)."""
+    for line in (markdown or "").splitlines():
+        m = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if m:
+            return m.group(1).replace("**", "").strip()[:120]
+    return ""
+
+
 def _word_count(text: str) -> int:
     return len([t for t in re.split(r"\s+", text or "") if t])
+
+
+def _check_totals(markdown: str) -> str:
+    """Flag (or fix) wrong table totals; one count-only log line (SIM-209)."""
+    from app.processing.draft_totals import check_table_totals, totals_fix_enabled
+
+    try:
+        fix = totals_fix_enabled()
+        out, issues = check_table_totals(markdown, fix=fix)
+    except Exception as exc:
+        logger.opt(exception=exc).warning("draft totals check failed; draft unchanged")
+        return markdown
+    if issues:
+        logger.info("draft_totals wrong={} tables={} action={}", len(issues),
+                    len({i.table for i in issues}), "fixed" if fix else "flagged")
+    return out
+
+
+@dataclass(frozen=True)
+class DocxBuildResult:
+    """Outcome of :meth:`DraftingAgent.build_docx_from_text` (SIM-216).
+
+    ``reason`` is None on success, else ``render_failed`` / ``upload_failed``.
+    ``route`` is the render route taken (``defaults``, ``skeleton_clone``,
+    ``llm_diff``, ``template_fill``, ``heuristic_fill``) or ``none``.
+    ``template`` is ``none`` (no template asked for), ``found`` or ``missing``
+    (asked for but not held; the standard layout was used instead).
+    """
+
+    url: Optional[str]
+    route: str
+    reason: Optional[str]
+    template: str
+
+
+TRACKED_REASON_TOO_MANY = "too_many_changes"
+
+
+def _tracked_revisions_enabled() -> bool:
+    """SIM-220 switch: revisions as tracked changes in the lawyer's file."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_revisions_as_tracked_changes", False))
+
+
+def _draft_review_enabled() -> bool:
+    """SIM-230 switch: a review after every delivered draft."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_review_enabled", True))
+
+
+def _review_comments_enabled() -> bool:
+    """SIM-234 switch: the review as Word comments in the delivered file."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_review_docx_comments_enabled", False))
+
+
+def _draft_sources_enabled() -> bool:
+    """SIM-239 switch: the source of each date and amount of a draft."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_sources_enabled", False))
+
+
+def _draft_sources_comments_enabled() -> bool:
+    """SIM-239 switch: the sources as Word comments too (needs SIM-234 on)."""
+    from app.core.config import settings as _settings
+
+    return bool(getattr(_settings, "draft_sources_docx_comments_enabled", False))
+
+
+def _annotate_with_review(
+    docx_bytes: bytes,
+    review: Dict[str, Any],
+    anchors: Dict[str, str],
+    fact_items: Optional[List[Tuple[str, int, str]]] = None,
+):
+    """Worker-thread body of the SIM-234 hook: the review's comment plan
+    written into ``docx_bytes``. ``fact_items`` (SIM-239) are the fact
+    comments, placed last. Returns a ``CommentResult``; never raises."""
+    from app.processing.docx_review_comments import add_review_comments, review_comment_items
+
+    return add_review_comments(docx_bytes, review_comment_items(review, anchors, fact_items))
+
+
+def _comments_outcome_code(result: Any) -> str:
+    """``applied|skipped|verify_failed|error`` for the summary line."""
+    from app.processing.docx_review_comments import REASON_ERROR, REASON_VERIFY
+
+    if result is None:
+        return "skipped"
+    if result.applied:
+        return "applied"
+    if result.reason == REASON_VERIFY:
+        return "verify_failed"
+    if result.reason == REASON_ERROR:
+        return "error"
+    return "skipped"
+
+
+def _review_for_document(
+    session_state: Dict[str, Any], draft_document: Any
+) -> Optional[Dict[str, Any]]:
+    """The stored review when it describes ``draft_document``'s version (SIM-230).
+
+    The same echo rule ``draftDocument`` follows: a later turn that shows the
+    same version shows the same review; any other version shows none.
+    """
+    if not _draft_review_enabled() or not isinstance(draft_document, dict):
+        return None
+    review = session_state.get("last_draft_review")
+    if not isinstance(review, dict):
+        return None
+    if _as_int(review.get("version")) != _as_int(draft_document.get("version")):
+        return None
+    return review
+
+
+def _sources_for_document(
+    session_state: Dict[str, Any], draft_document: Any
+) -> Optional[List[Dict[str, Any]]]:
+    """The stored ``draftSources`` when they describe ``draft_document``'s
+    version (SIM-239); the echo rule of :func:`_review_for_document`."""
+    if not _draft_sources_enabled() or not isinstance(draft_document, dict):
+        return None
+    stored = session_state.get("last_draft_sources")
+    if not isinstance(stored, dict) or not isinstance(stored.get("items"), list):
+        return None
+    if _as_int(stored.get("version")) != _as_int(draft_document.get("version")):
+        return None
+    return stored["items"]
+
+
+def _docx_delivery_fields(markdown: str, download_url: Optional[str]) -> Dict[str, Any]:
+    """Additive ``draftDocument`` fields (SIM-202).
+
+    ``docxStatus`` tells the backend whether ``downloadUrl`` carries the AI's
+    Word file; ``placeholderCount`` is how many distinct ``<Label>`` fill-ins
+    the lawyer still has to complete.
+    """
+    return {
+        "docxStatus": "ready" if download_url else "failed",
+        "placeholderCount": count_placeholders(markdown),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +1013,16 @@ def _normalize_suggestions(raw: List[Any]) -> List[Dict[str, Any]]:
         )
     cleaned = _filter_forbidden_acts(_dedupe_suggestions(cleaned))
     return cleaned[:_MAX_SUGGESTIONS]
+
+
+def _incoming_format_layout(request_fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The request's chosen format: top-level ``formatLayout``, else
+    ``draftOrigin.formatLayout``; None when neither carries formatting."""
+    origin = (request_fields or {}).get("draftOrigin")
+    nested = None
+    if isinstance(origin, dict):
+        nested = origin.get("formatLayout", origin.get("format_layout"))
+    return select_format_layout((request_fields or {}).get("formatLayout"), nested)
 
 
 class DraftingAgent:
@@ -1755,6 +2157,17 @@ class DraftingAgent:
         # Skip re-extraction when content hash is stable.
         downloaded_bytes: Optional[bytes] = None
         ext_lower = (extension or "").lstrip(".").lower()
+        # SIM-228: the uploaded file's own type. A .doc is converted to .docx
+        # below and then handled as one (ext_lower becomes "docx"); the stored
+        # payload keeps the source type so a later re-download is converted too.
+        source_ext = ext_lower
+        doc_conversion: Optional[str] = (
+            previous_payload.get("doc_conversion") if previous_payload else None
+        )
+        # A .doc cached before SIM-228 has text but no skeleton: re-ingest it
+        # once (only when a converter is installed, so a host without one does
+        # not re-profile it on every sync).
+        reingest_doc = source_ext == "doc" and needs_doc_conversion(previous_payload)
         # True only when we just downloaded + extracted (vs. reused cached
         # text); gates the one-time LLM OCR cleanup pass below.
         fresh_extract = False
@@ -1763,6 +2176,7 @@ class DraftingAgent:
             and file_hash
             and previous_payload.get("file_hash") == file_hash
             and previous_payload.get("extracted_text")
+            and not reingest_doc
         ):
             logger.debug(
                 "Template {} content unchanged (hash match) — reusing cached extract",
@@ -1782,6 +2196,14 @@ class DraftingAgent:
                     file_url, filename
                 )
                 downloaded_bytes = content
+                if source_ext == "doc" and content:
+                    # SIM-228: give a .doc the .docx path end to end
+                    # (structured text, stored skeleton, template routes).
+                    converted = await _convert_doc_template(content)
+                    doc_conversion = "ok" if converted else "failed"
+                    if converted:
+                        content = downloaded_bytes = converted
+                        ext_lower = "docx"
             except Exception as e:
                 logger.error(
                     "Template download failed (user={}, template={}, url={}): {}",
@@ -1798,7 +2220,7 @@ class DraftingAgent:
                 extracted_text = await asyncio.to_thread(
                     file_processor.process_file_by_extension,
                     content,
-                    _filename_for_extraction(name, extension),
+                    _filename_for_extraction(name, ext_lower or extension),
                 )
             except Exception as e:
                 logger.error(
@@ -1843,6 +2265,28 @@ class DraftingAgent:
         ):
             template_docx_gcs_uri = previous_payload.get("template_docx_gcs_uri")
         else:
+            from app.core.config import settings as _fid_settings
+
+            if ext_lower in ("pdf",) + _TEMPLATE_IMAGE_EXTENSIONS and downloaded_bytes \
+                    and getattr(_fid_settings, "template_fidelity_ingest", False):
+                # SIM-205/206: rebuild a PDF, scan or photo template as a
+                # clean, editable .docx from its measured format. None (or an
+                # error) leaves the previous converter below to run.
+                try:
+                    from app.processing.template_fidelity.ingest import build_template_docx
+
+                    rebuilt = await build_template_docx(downloaded_bytes, ext_lower)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.opt(exception=exc).warning(
+                        "Template fidelity rebuild failed (template={}); falling back",
+                        template_id,
+                    )
+                    rebuilt = None
+                if rebuilt:
+                    downloaded_bytes = rebuilt
+                    ext_lower = "docx"
             if ext_lower == "pdf" and downloaded_bytes:
                 # Convert PDF → DOCX so the existing upload-as-DOCX block
                 # below can handle it. On failure we log and continue
@@ -1936,6 +2380,9 @@ class DraftingAgent:
             previous_payload
             and file_hash
             and previous_payload.get("file_hash") == file_hash
+            # SIM-228: a .doc re-ingested for conversion is profiled again
+            # from its structured text (its cached profile came from a scrape).
+            and not reingest_doc
         )
         if (
             hash_stable
@@ -2046,7 +2493,8 @@ class DraftingAgent:
             "user_id": user_id,
             "category": category,
             "name": name,
-            "extension": ext_lower,
+            "extension": source_ext,
+            "doc_conversion": doc_conversion,
             "mime_type": mime_type or "",
             "file_hash": file_hash or "",
             "source_path": path or "",
@@ -4123,13 +4571,24 @@ class DraftingAgent:
         The turn runs under a fresh template version-pin table, so a draft
         started from a global template keeps reading the version it began on.
         """
-        with version_pins():
-            return await self._handle_turn(
-                user_message=user_message,
-                case_context=case_context,
-                request_fields=request_fields,
-                conversation_history=conversation_history,
-            )
+        base_token = _TURN_REVISION_BASE.set(None)
+        pending_token = _TURN_PENDING_BASE.set(None)
+        advocates_token = _TURN_ADVOCATES.set(None)
+        token = _TURN_FORMAT_LAYOUT.set(None)
+        try:
+            with version_pins():
+                return await self._handle_turn(
+                    user_message=user_message,
+                    case_context=case_context,
+                    request_fields=request_fields,
+                    conversation_history=conversation_history,
+                )
+        finally:
+            _TURN_FORMAT_LAYOUT.reset(token)
+            # SIM-237: the advocates never outlive the turn (stop, error or not).
+            _TURN_ADVOCATES.reset(advocates_token)
+            _TURN_PENDING_BASE.reset(pending_token)
+            _TURN_REVISION_BASE.reset(base_token)
 
     async def _handle_turn(
         self,
@@ -4160,6 +4619,31 @@ class DraftingAgent:
             workspace_id=workspace_id, actionable_id=actionable_id
         )
 
+        # SIM-237: this turn's advocates (validated, turn-local). From here on
+        # the lawyer's message and the replayed history reach every prompt
+        # masked; the raw message is kept only to read an advocate pick.
+        turn_advocates = self._begin_turn_advocates(request_fields, session_state)
+        _TURN_ADVOCATES.set(turn_advocates)
+        if turn_advocates is not None and turn_advocates.ctx is not None:
+            turn_advocates.answer_text = user_message or ""
+            user_message = _mask_turn(user_message or "") or ""
+            conversation_history = [
+                {**h, "content": _mask_turn(h.get("content"))}
+                if isinstance(h, dict) and isinstance(h.get("content"), str)
+                else h
+                for h in (conversation_history or [])
+            ]
+
+        # SIM-217: the chosen format rides on every drafting message (top
+        # level or inside draftOrigin). A turn that omits it keeps the
+        # session's, so revisions, translations and finalize stay formatted.
+        incoming_format = _incoming_format_layout(request_fields)
+        stored_format = (session_state or {}).get("format_layout")
+        _TURN_FORMAT_LAYOUT.set(
+            incoming_format
+            or (stored_format if isinstance(stored_format, dict) else None)
+        )
+
         # A global template is read at the version the draft started from: the
         # request's own when it names a template, else the session's.
         if (request_fields.get("templateId") or "").strip():
@@ -4173,6 +4657,27 @@ class DraftingAgent:
                 (session_state or {}).get("template_id"),
                 (session_state or {}).get("template_version"),
             )
+
+        # SIM-219: the backend sends its latest stored .docx of the draft
+        # (with the lawyer's own editor changes). Revise THAT, not our copy.
+        # Checked before any model call: a refusal returns here, unsaved.
+        # With `latestVersion` the base is required (`baseRequired`): no link,
+        # a failed link or the backend's own open-changes flag refuses the
+        # turn; the AI's copy is never used instead.
+        draft_id = (request_fields.get("draftId") or "").strip() or None
+        base_url = (request_fields.get("baseDocumentUrl") or "").strip()
+        base_version = request_fields.get("baseVersion")
+        adopted_base_chars: Optional[int] = None
+        if base_url or request_fields.get("baseRequired"):
+            refusal, session_state, adopted_base_chars = await self._adopt_revision_base(
+                base_url=base_url,
+                base_version=base_version,
+                session_state=session_state,
+                open_changes_flag=bool(request_fields.get("baseOpenChanges")),
+                expected_sha256=request_fields.get("baseSha256"),
+            )
+            if refusal is not None:
+                return refusal
 
         # Greeting fast-path — runs BEFORE any drafting-state branch.
         # A bare "hi" / "hello" / "good morning" must always route to
@@ -4228,12 +4733,18 @@ class DraftingAgent:
                 "suggested_draft_id"
             ) or ""
             _session_template = (session_state or {}).get("template_id") or ""
+            # The frontend re-sends the thread's templateId on every message.
+            # A template the lawyer set aside (incompatible-template option
+            # a/b/c) is therefore not a new pick: re-kicking on it re-flagged
+            # the same template and re-asked a/b/c on every reply.
+            _set_aside_template = (session_state or {}).get("set_aside_template_id") or ""
             _session_id_changed = (
                 _incoming_suggestion
                 and _incoming_suggestion != _session_suggestion
             ) or (
                 _incoming_template
                 and _incoming_template != _session_template
+                and _incoming_template != _set_aside_template
             )
             explicit_kickoff = has_explicit_template and (
                 not session_state or _session_id_changed
@@ -4330,6 +4841,7 @@ class DraftingAgent:
                     "gathered_facts",
                     "incompatible",
                     "_draft_just_delivered",
+                    "unproductive_question_turns",
                 ):
                     session_state.pop(stale_key, None)
                 session_state["draft_status"] = "analyzing"
@@ -4473,6 +4985,7 @@ class DraftingAgent:
                         "incompatible",
                         "_draft_just_delivered",
                         "last_offered_options",
+                        "unproductive_question_turns",
                     ):
                         session_state.pop(stale_key, None)
                     session_state["draft_status"] = "analyzing"
@@ -4564,6 +5077,12 @@ class DraftingAgent:
         # next turn (BE only wants isDraft=true on the actual delivery turn).
         is_draft_delivery = bool(session_state.pop("_draft_just_delivered", False))
 
+        # SIM-237: no token is ever stored; the pick and the asked flag carry
+        # over even when a kickoff rebuilt the session; one summary line.
+        self._finish_turn_advocates(
+            session_state, turn_advocates, delivered=is_draft_delivery
+        )
+
         # Pick up any numbered menu the assistant just emitted so the
         # NEXT turn can interpret short replies in context. We always
         # refresh this field from the new assistant message — when the
@@ -4585,6 +5104,13 @@ class DraftingAgent:
             # value so the next turn starts clean.
             session_state.pop("last_offered_options", None)
 
+        # SIM-217: keep the latest format (without its short-lived image
+        # links) so a later turn that omits it still applies it.
+        if incoming_format:
+            session_state["format_layout"] = without_image_links(incoming_format)
+        elif isinstance(stored_format, dict) and not session_state.get("format_layout"):
+            session_state["format_layout"] = stored_format
+
         # Persist the updated session state (best-effort).
         await self._save_session_state(
             workspace_id=workspace_id,
@@ -4593,14 +5119,151 @@ class DraftingAgent:
             session_state=session_state,
         )
 
-        return {
-            "content": session_state.get("last_assistant_message") or "",
+        draft_document = session_state.get("last_draft_document")
+        pending = _TURN_PENDING_BASE.get()
+        if adopted_base_chars is not None:
+            logger.info(
+                "draft_revise_from_base outcome={} tracked=0 comments=0 chars={} "
+                "accepted={} kept_comments={}",
+                "revised" if is_draft_delivery else "adopted",
+                adopted_base_chars,
+                pending.accepted if pending is not None else 0,
+                pending.comments if pending is not None else 0,
+            )
+        content = session_state.get("last_assistant_message") or ""
+        if is_draft_delivery and pending is not None:
+            # SIM-245: counts only, after the draft (and any fallback notice).
+            notes = []
+            if pending.accepted:
+                notes.append(pending_accepted_notice(pending.accepted))
+            if pending.not_carried:
+                notes.append(comments_not_carried_notice(pending.not_carried))
+            if notes:
+                joined = " ".join(notes)
+                content = f"{content}\n\n{joined}" if content else joined
+        if isinstance(draft_document, dict) and (draft_id or adopted_base_chars is not None):
+            # Echo the backend's ids on a copy: the persisted session keeps
+            # the AI's own record unchanged.
+            draft_document = dict(draft_document)
+            if draft_id:
+                draft_document["draftId"] = draft_id
+            if adopted_base_chars is not None and is_draft_delivery:
+                draft_document["baseVersion"] = _as_int(base_version)
+
+        result = {
+            "content": content,
             "draftStatus": session_state.get("draft_status") or "gathering_info",
             "openQuestions": list(session_state.get("open_questions") or []),
-            "draftDocument": session_state.get("last_draft_document"),
+            "draftDocument": draft_document,
+            # SIM-230: the review of the version returned, when there is one.
+            "draftReview": _review_for_document(session_state, draft_document),
+            # SIM-239: the sources of its dates and amounts, same echo rule.
+            "draftSources": _sources_for_document(session_state, draft_document),
             "isDraft": is_draft_delivery,
             "session_state": session_state,
         }
+        if turn_advocates is not None:
+            # SIM-237: the chat pick, for the backend to save to the case
+            # (the handler sends it only when the asker may edit the case).
+            if turn_advocates.selected_ids:
+                result["advocatesOnRecordSelected"] = list(turn_advocates.selected_ids)
+            # Internal (never emitted): masks the drafting chips' prompt.
+            ctx = turn_advocates.ctx
+            if ctx is not None:
+                result["advocateMask"] = lambda text, _ctx=ctx: adv.mask(text, _ctx)
+        return result
+
+    async def _adopt_revision_base(
+        self,
+        *,
+        base_url: str,
+        base_version: Any,
+        session_state: Optional[Dict[str, Any]],
+        open_changes_flag: bool = False,
+        expected_sha256: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[int]]:
+        """Read the backend's latest .docx and make it the session's draft.
+
+        Returns ``(refusal_turn, session_state, adopted_chars)``. A refusal
+        turn (``open_changes`` / ``base_unreadable``) is the whole reply for
+        this turn: no model call, no ``draftDocument``, ``draftStatus`` stays
+        ``ready`` and the session is left as it was. Otherwise the base text
+        replaces ``last_draft_markdown`` so every later step of the turn
+        (router preview, revision prompt, regressed-value restore, finalize,
+        translate) works from the lawyer's version.
+
+        ``open_changes_flag`` (the backend's ``latestVersion.openChanges``)
+        refuses before any download, unless SIM-245's
+        ``DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`` is on: then the file
+        itself decides, its pending changes are accepted and its comments
+        kept. An empty ``base_url`` refuses as unreadable;
+        ``expected_sha256`` must match the downloaded bytes.
+        """
+        from app.processing.draft_revision_base import (
+            OUTCOME_OK,
+            OUTCOME_OPEN_CHANGES,
+            OUTCOME_UNREADABLE,
+            RevisionBase,
+            load_revision_base,
+            pending_changes_enabled,
+        )
+
+        try:
+            if open_changes_flag and not pending_changes_enabled():
+                base = RevisionBase(outcome=OUTCOME_OPEN_CHANGES, reason="backend_flag")
+            elif not base_url:
+                base = RevisionBase(outcome=OUTCOME_UNREADABLE, reason="no_url")
+            else:
+                base = await load_revision_base(base_url, expected_sha256=expected_sha256)
+        except asyncio.CancelledError:
+            logger.warning("draft_revise_from_base cancelled while reading the base file")
+            raise
+
+        if base.outcome != OUTCOME_OK:
+            logger.info(
+                "draft_revise_from_base outcome={} tracked={} comments={} chars=0 reason={}",
+                base.outcome,
+                base.tracked_changes,
+                base.comments,
+                base.reason or "-",
+            )
+            return (
+                {
+                    "content": base.message(),
+                    "draftStatus": "ready",
+                    "openQuestions": [],
+                    "draftDocument": None,
+                    "draftRefusal": base.refusal(),
+                    "isDraft": False,
+                    "session_state": session_state,
+                },
+                session_state,
+                None,
+            )
+
+        state: Dict[str, Any] = session_state if session_state is not None else {}
+        markdown = normalize_if_enabled(base.markdown).strip()
+        state["last_draft_markdown"] = markdown
+        version = _as_int(base_version)
+        if version is not None:
+            # The backend's version is the only one that counts; aligning ours
+            # makes the next AI version vN+1 of the lawyer's vN.
+            state["current_draft_version"] = version
+            state["base_version"] = version
+        if not (state.get("draft_title") or "").strip():
+            state["draft_title"] = _first_heading(markdown) or "Draft"
+        if (state.get("draft_status") or "").strip() not in self._ACTIVE_DRAFT_STATUSES:
+            # A stored version exists, so the draft is ready to revise.
+            state["draft_status"] = "ready"
+        if base.docx_bytes:
+            # SIM-220: kept for this turn only, for the tracked-changes path.
+            _TURN_REVISION_BASE.set((base.docx_bytes, markdown))
+        if base.accepted_changes or base.comments_source:
+            # SIM-245: the count for the reply and the comments to carry.
+            _TURN_PENDING_BASE.set(
+                _PendingBase(base.accepted_changes, base.comments, base.comments_source)
+            )
+        return None, state, len(markdown)
 
     async def _dispatch_classified_turn(
         self,
@@ -4744,6 +5407,230 @@ class DraftingAgent:
         )
 
     # ------------------------------------------------------------------ helpers
+
+    # ------------------------------------------------------------- advocates
+
+    @staticmethod
+    def _begin_turn_advocates(
+        request_fields: Dict[str, Any], session_state: Optional[Dict[str, Any]]
+    ) -> Optional[adv.TurnAdvocates]:
+        """SIM-237: the turn's advocate state, or None (flag off / nothing).
+
+        The list used (design §1): a non-empty ``advocatesOnRecord``, else
+        the session's picked directory ids resolved against this turn's
+        directory, else none. Never a fallback to ``assistingAdvocate``.
+        """
+        if not _advocate_fill_enabled():
+            return None
+        raw = adv.context_from_request(request_fields)
+        session = session_state or {}
+        stored = session.get(ADVOCATE_SELECTION_KEY)
+        selection = [
+            str(x) for x in (stored if isinstance(stored, list) else [])
+            if isinstance(x, (str, int)) and not isinstance(x, bool)
+        ]
+        asked = bool(session.get(ADVOCATE_ASKED_KEY))
+        if raw is None and not selection and not asked:
+            return None
+        return adv.TurnAdvocates(
+            raw=raw,
+            ctx=adv.resolve_on_record(raw, selection),
+            selection=selection,
+            asked=asked,
+            mutations_allowed=bool((request_fields or {}).get("mutationsAllowed", True)),
+        )
+
+    @staticmethod
+    def _finish_turn_advocates(
+        session_state: Dict[str, Any],
+        turn: Optional[adv.TurnAdvocates],
+        *,
+        delivered: bool,
+    ) -> None:
+        """Unmask what the turn stores, carry the two session keys, add the
+        reply notice and write the one ``advocate_fill`` line (counts only)."""
+        if turn is not None and turn.ctx is not None:
+            for key in ("last_assistant_message", "draft_title", "suggestion_title",
+                        "last_draft_markdown"):
+                if isinstance(session_state.get(key), str):
+                    session_state[key] = _unmask_turn(session_state[key])
+            gathered = session_state.get("gathered_facts")
+            if isinstance(gathered, dict):
+                session_state["gathered_facts"] = {
+                    k: _unmask_turn(v) if isinstance(v, str) else v
+                    for k, v in gathered.items()
+                }
+            questions = session_state.get("open_questions")
+            if isinstance(questions, list):
+                session_state["open_questions"] = [
+                    {**q, "label": _unmask_turn(q.get("label"))}
+                    if isinstance(q, dict) and isinstance(q.get("label"), str) else q
+                    for q in questions
+                ]
+            doc = session_state.get("last_draft_document")
+            if isinstance(doc, dict):
+                for key in ("title", "content"):
+                    if isinstance(doc.get(key), str):
+                        doc[key] = _unmask_turn(doc[key])
+        if turn is not None:
+            if turn.selection:
+                session_state[ADVOCATE_SELECTION_KEY] = list(turn.selection)
+            if turn.asked:
+                session_state[ADVOCATE_ASKED_KEY] = True
+            if turn.notice:
+                message = (session_state.get("last_assistant_message") or "").rstrip()
+                session_state["last_assistant_message"] = (
+                    "{}\n\n{}".format(message, turn.notice) if message else turn.notice
+                )
+        asked_now = bool(turn is not None and turn.asked_now)
+        if not (delivered or asked_now):
+            return
+        ctx = turn.ctx if turn is not None else None
+        stats = turn.stats if turn is not None else adv.FillStats()
+        logger.info(
+            "advocate_fill enabled={} on_record={} directory={} assisting={} asked={} "
+            "selected={} filled={} tokens_restored={} docx_filled={} excluded={} "
+            "unmatched_advocate={} masked={} ms={}",
+            1 if _advocate_fill_enabled() else 0,
+            len(ctx.on_record) if ctx is not None else 0,
+            len(ctx.directory) if ctx is not None else 0,
+            1 if ctx is not None and ctx.assisting is not None else 0,
+            1 if asked_now else 0,
+            turn.outcome if turn is not None else "none",
+            stats.filled,
+            stats.tokens_restored,
+            turn.docx_filled if turn is not None else 0,
+            stats.excluded,
+            stats.unmatched_advocate,
+            turn.masked if turn is not None else 0,
+            int(turn.ms) if turn is not None else 0,
+        )
+
+    @staticmethod
+    def _advocate_kickoff_questions(
+        open_qs: List[Dict[str, Any]],
+        variables: Any,
+        *,
+        has_template: bool,
+    ) -> "tuple[List[Dict[str, Any]], bool]":
+        """SIM-237 kickoff (design §5): drop the per-variable advocate
+        questions and, once per session, add the one "which advocates"
+        question. Runs after the question de-dup, so no name reaches a model.
+
+        Returns ``(open_qs, asked_now)``. Identity without advocates.
+        """
+        turn = _TURN_ADVOCATES.get()
+        if turn is None or turn.ctx is None:
+            return open_qs, False
+        ctx = turn.ctx
+        directory_route = not ctx.on_record and bool(ctx.directory)
+        main_slots = ("onrecord", "senior", "aor")
+        kept: List[Dict[str, Any]] = []
+        has_main_slot = False
+        for q in open_qs or []:
+            if adv.is_advocate_question(q):
+                continue
+            slot = adv.question_slot(q)
+            if slot is None:
+                kept.append(q)
+                continue
+            if slot.who in main_slots:
+                has_main_slot = True
+            if adv.resolve_slot(slot, ctx) is not None:
+                continue  # covered by the list or the asker's own entry
+            if directory_route and slot.who in main_slots:
+                continue  # the one advocate question replaces it
+            kept.append(q)
+        for var in variables or []:
+            slot = adv.variable_slot(var)
+            if slot is not None and slot.who in main_slots:
+                has_main_slot = True
+        asked_now = False
+        if directory_route and not turn.asked and (has_main_slot or not has_template):
+            kept.append(adv.advocate_question(ctx.directory))
+            turn.asked = True
+            turn.asked_now = True
+            asked_now = True
+        return kept, asked_now
+
+    @staticmethod
+    def _append_advocate_question(message: str) -> str:
+        """The fixed question sentence and the numbered directory, in code."""
+        ctx = _turn_advocate_ctx()
+        if ctx is None:
+            return message
+        block = "\n".join(
+            [adv.ADVOCATE_QUESTION_SENTENCE, ""] + adv.directory_lines(ctx.directory)
+        )
+        if (message or "").strip():
+            return "{}\n\n{}".format(message.rstrip(), block)
+        return block
+
+    @staticmethod
+    def _apply_advocate_answer() -> "tuple[bool, bool]":
+        """SIM-237 answer turn: read the pick in code. ``(picked, consumed)``.
+
+        ``consumed`` is true when the reply was only a pick or a skip, so the
+        answer mapper (a model) is not called for it. A skip or an unclear
+        reply closes the question for the session; slots stay placeholders.
+        """
+        turn = _TURN_ADVOCATES.get()
+        if turn is None:
+            return False, False
+        text = turn.answer_text or ""
+        directory = turn.raw.directory if turn.raw is not None else ()
+        ids, status = adv.parse_advocate_answer(text, directory)
+        consumed = adv.parse_consumes_message(text)
+        turn.asked = True
+        if status == "ok" and ids:
+            turn.selected_ids = list(ids)
+            turn.ctx = adv.resolve_on_record(turn.raw, ids)
+            if turn.mutations_allowed:
+                turn.selection = list(ids)  # kept for the session
+                turn.outcome = "ok"
+            else:
+                # A view collaborator's pick fills this turn's draft only.
+                turn.outcome = "view"
+                turn.notice = adv.ADVOCATE_VIEW_ONLY_NOTICE
+            return True, consumed
+        turn.outcome = status if status in ("skip", "unclear") else "unclear"
+        turn.notice = adv.ADVOCATE_SKIPPED_NOTICE
+        return False, consumed
+
+    async def _advocate_docx_pass(
+        self, docx_bytes: Optional[bytes], *, route: str
+    ) -> Optional[bytes]:
+        """SIM-237 (design §8): fill the template's own advocate placeholders
+        (headers and footers included) and restore any token a model left in
+        the file. Never a ``block``; never on ``defaults`` or tracked
+        revisions. A failure keeps the bytes and logs one count-only line."""
+        turn = _TURN_ADVOCATES.get()
+        if (
+            turn is None or turn.ctx is None or not docx_bytes or route == "defaults"
+            or not _advocate_fill_enabled()
+        ):
+            return docx_bytes
+        ctx = turn.ctx
+
+        def _run(data: bytes) -> "tuple[bytes, int]":
+            from app.processing.docx_template_filler import extract_placeholders, fill_template
+
+            values = adv.docx_values(extract_placeholders(data), ctx)
+            if not values:
+                return data, 0
+            return fill_template(data, values), len(values)
+
+        try:
+            out, filled = await asyncio.to_thread(_run, docx_bytes)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "advocate_fill docx pass failed route={} error={}", route, type(exc).__name__
+            )
+            return docx_bytes
+        turn.docx_filled += filled
+        return out
 
     async def _load_session_state(
         self, *, workspace_id: str, actionable_id: str
@@ -5178,6 +6065,12 @@ class DraftingAgent:
                 # Reference & Date' vs separate 'Reference Number' + 'Date').
                 if open_qs:
                     open_qs = await self._dedup_kickoff_questions(open_qs)
+                # SIM-237: after the de-dup (a model), so the directory's
+                # names never reach it. Covered advocate variables are not
+                # asked; without a case list, one question replaces them.
+                open_qs, advocate_asked = self._advocate_kickoff_questions(
+                    open_qs, registry_vars, has_template=True
+                )
                 # Present the COMPLETE question set as ONE grouped, numbered
                 # Critical/Important/Optional list — so the lawyer answers
                 # everything in a single round. The deterministic block (built
@@ -5185,9 +6078,16 @@ class DraftingAgent:
                 # question list, guaranteeing the chat matches the structured
                 # inputs and that coverage-added fields are never relegated to a
                 # confusing trailing addendum.
-                if open_qs:
+                listed_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
+                if listed_qs:
                     message = self._merge_full_questions_into_message(
-                        message, open_qs, draft_title
+                        message, listed_qs, draft_title
+                    )
+                if advocate_asked:
+                    message = self._append_advocate_question(
+                        message
+                        or "I have initiated the drafting of {} based on the present "
+                        "case context.".format(draft_title)
                     )
 
             if not message:
@@ -5323,6 +6223,13 @@ class DraftingAgent:
         # but nothing fit.
         if no_match_prefix:
             message = f"{no_match_prefix}\n\n{message}"
+        # SIM-237: a draft without a template may get an advocate block, so
+        # with no case list the one advocate question is asked here too.
+        open_qs, advocate_asked = self._advocate_kickoff_questions(
+            open_qs, [], has_template=False
+        )
+        if advocate_asked:
+            message = self._append_advocate_question(message)
 
         return {
             "source": source or "blank",
@@ -5376,44 +6283,89 @@ class DraftingAgent:
         draft_title = session_state.get("draft_title") or "New Draft"
 
         # Map user's free-text response onto remaining open questions.
-        if open_qs and (user_message or "").strip():
+        # An answer the lawyer defers ("to be confirmed", "pending") comes
+        # back as DEFERRED_ANSWER and is stored as a `<Title>` placeholder:
+        # the question is settled, and the render keeps the gap visible.
+        # SIM-237: the "which advocates" answer is read in code first and the
+        # question is taken out of the mapper's list (the mapper is a model;
+        # the message it gets is masked). Asked once: any reply closes it.
+        advocate_answered = False
+        advocate_consumed = False
+        if any(adv.is_advocate_question(q) for q in open_qs):
+            open_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
+            advocate_answered, advocate_consumed = self._apply_advocate_answer()
+            advocate_answered = advocate_answered or advocate_consumed
+
+        deferred_count = 0
+        if open_qs and (user_message or "").strip() and not advocate_consumed:
             mapping = await self._map_answers_to_questions(
                 user_message=user_message,
                 open_questions=open_qs,
             )
+            labels = {q.get("id"): q.get("label") for q in open_qs}
             for qid, value in (mapping or {}).items():
-                if value:
-                    gathered[qid] = value
+                if not value or qid not in labels:
+                    continue
+                if value == self.DEFERRED_ANSWER:
+                    gathered[qid] = self._deferred_placeholder(labels[qid], qid)
+                    deferred_count += 1
+                else:
+                    # Stored state is never masked.
+                    gathered[qid] = _unmask_turn(value)
         # Remaining open questions are those not in `gathered`.
         remaining = [q for q in open_qs if not gathered.get(q.get("id"))]
-        gathered_anything_new = gathered != gathered_before
+        gathered_anything_new = gathered != gathered_before or advocate_answered
         session_state["gathered_facts"] = gathered
         session_state["open_questions"] = remaining
 
         if remaining:
-            # Render-now shortcut: when the lawyer's message is an ack /
-            # forward-action instruction ("ok", "proceed", "go ahead",
-            # "draft it") AND no new facts were extracted this turn,
-            # the lawyer is asking us to finalise with what we have.
-            # The render prompt already emits `<placeholder>` labels for
-            # any unanswered slots — see CONSTRAINTS in
-            # `build_draft_render_prompt`. This breaks the "static
-            # repeat" loop where the bot would re-ask the same scoping
-            # questions on every "ok" turn.
-            if (
-                not gathered_anything_new
-                and self._is_render_now_reply(user_message)
-            ):
-                return await self._render_and_attach(
-                    case_context=case_context,
-                    session_state=session_state,
-                    lawyer_instructions=(user_message or "").strip() or None,
-                    mode_override=None,
-                )
+            # Render-now shortcut: a turn that captured nothing new is the
+            # lawyer telling us to finalise with what we have when it is
+            #   - an ack / forward-action ("ok", "proceed", "draft it");
+            #   - a deferral ("to be confirmed", "pending", "will share
+            #     later") the mapper could not pin to individual questions;
+            #   - or ANY non-question reply to a list already re-asked once.
+            # The render prompt emits `<placeholder>` labels for unanswered
+            # slots (CONSTRAINTS in `build_draft_render_prompt`). Without
+            # the last two the bot re-asked the same list on every reply to
+            # a lawyer who had said, item by item, that the values were not
+            # yet available.
+            unproductive_turns = int(session_state.get("unproductive_question_turns") or 0)
+            if not gathered_anything_new:
+                reason = None
+                if self._is_render_now_reply(user_message):
+                    reason = "render_now"
+                elif self._is_deferral_reply(user_message):
+                    reason = "deferral"
+                elif unproductive_turns >= 1 and not self._is_question_reply(user_message):
+                    reason = "repeat_ask"
+                if reason:
+                    logger.info(
+                        "drafting rendering with placeholders reason={} open_questions={}",
+                        reason,
+                        len(remaining),
+                    )
+                    session_state["unproductive_question_turns"] = 0
+                    return await self._render_and_attach(
+                        case_context=case_context,
+                        session_state=session_state,
+                        lawyer_instructions=(user_message or "").strip() or None,
+                        mode_override=None,
+                    )
+                session_state["unproductive_question_turns"] = unproductive_turns + 1
+            else:
+                session_state["unproductive_question_turns"] = 0
             message = self._compose_questions_message(remaining, draft_title)
             session_state["draft_status"] = "gathering_info"
             session_state["last_assistant_message"] = message
             return session_state
+
+        session_state["unproductive_question_turns"] = 0
+        if deferred_count:
+            logger.info(
+                "drafting rendering with placeholders reason=deferred_answers deferred={}",
+                deferred_count,
+            )
 
         # All slots filled — render the final draft.
         return await self._render_and_attach(
@@ -5439,6 +6391,47 @@ class DraftingAgent:
         }
     )
 
+    # Sentinel the answer mapper returns for a question the lawyer deferred.
+    DEFERRED_ANSWER = "__DEFERRED__"
+
+    # "Not available yet" wording. Matched only on a turn whose answers
+    # mapped to nothing, so a real answer that happens to contain "pending"
+    # ("a suit is pending in Delhi") is never mistaken for a deferral.
+    _DEFERRAL_RE = re.compile(
+        r"\b("
+        r"to be (?:confirmed|verified|provided|obtained|calculated|determined|shared|"
+        r"supplied|added|filled|decided|finali[sz]ed|ascertained)"
+        r"|tbc|tbd|tba|pending|not (?:yet )?(?:available|known|confirmed|ready)"
+        r"|(?:will|shall|would) (?:share|provide|confirm|send|update|give|add)\b.{0,30}\blater"
+        r"|(?:don'?t|do not|doesn'?t|does not) have (?:it|them|these|this|those)"
+        r"|leave (?:it |them |these |those )?(?:blank|empty|as placeholders?)"
+        r"|(?:use|keep|with) placeholders?"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_deferral_reply(cls, text: str) -> bool:
+        """True iff the reply says the asked-for values are not available yet."""
+        return bool(cls._DEFERRAL_RE.search(text or ""))
+
+    @staticmethod
+    def _is_question_reply(text: str) -> bool:
+        """True iff the reply is a clarifying question rather than an answer.
+
+        A question ("what do you mean by GMV?") must get the list again, not
+        a draft, so it never counts toward the repeat-ask render.
+        """
+        return (text or "").strip().endswith("?")
+
+    @staticmethod
+    def _deferred_placeholder(label: Any, qid: Any) -> str:
+        """`<Title>` for a deferred question, from its "Title: question" label."""
+        title = str(label or "").split(":", 1)[0].strip().strip("*").strip()
+        if not title:
+            title = str(qid or "").replace("_", " ").strip() or "to be confirmed"
+        return f"<{title}>"
+
     @classmethod
     def _is_render_now_reply(cls, text: str) -> bool:
         """True iff the message is "render now / proceed" intent.
@@ -5455,6 +6448,23 @@ class DraftingAgent:
             return True
         normalised = cls._normalize_ack_text(raw)
         return normalised in cls._RENDER_NOW_PHRASES
+
+    @staticmethod
+    def _set_template_aside(
+        target: Dict[str, Any],
+        session_state: Dict[str, Any],
+        request_fields: Optional[Dict[str, Any]],
+    ) -> None:
+        """Remember the template the lawyer set aside, so the frontend's
+        re-sent templateId on the next message does not restart the session."""
+        template_id = (
+            session_state.get("template_id")
+            or (request_fields or {}).get("templateId")
+            or session_state.get("set_aside_template_id")
+            or ""
+        ).strip()
+        if template_id:
+            target["set_aside_template_id"] = template_id
 
     async def _handle_incompatible_reply(
         self,
@@ -5537,9 +6547,11 @@ class DraftingAgent:
             for k in ("actionable_id", "user_id", "workspace_id", "created_at"):
                 if session_state.get(k):
                     new_state[k] = session_state[k]
+            self._set_template_aside(new_state, session_state, request_fields)
             return new_state
 
         if intent == "change_template":
+            self._set_template_aside(session_state, session_state, request_fields)
             session_state["template_id"] = None
             session_state["template_name"] = None
             session_state["incompatible"] = False
@@ -5553,6 +6565,7 @@ class DraftingAgent:
             return session_state
 
         if intent == "cancel":
+            self._set_template_aside(session_state, session_state, request_fields)
             session_state["template_id"] = None
             session_state["template_name"] = None
             session_state["incompatible"] = False
@@ -6549,7 +7562,11 @@ class DraftingAgent:
         draft_status = (session_state.get("draft_status") or "").strip()
         draft_title = (session_state.get("draft_title") or "").strip()
         last_draft_md = (session_state.get("last_draft_markdown") or "")
-        last_draft_preview = last_draft_md.strip()[:400] if last_draft_md else ""
+        # SIM-237: masked before the cut, so no advocate value (or half of
+        # one) reaches the router; the message and history are masked already.
+        last_draft_preview = (
+            (_mask_turn(last_draft_md) or "").strip()[:400] if last_draft_md else ""
+        )
         pending_menu = list(session_state.get("last_offered_options") or [])
         gathered_keys = list((session_state.get("gathered_facts") or {}).keys())
         template_id = session_state.get("template_id")
@@ -6895,9 +7912,18 @@ TASK: Return a JSON object mapping each question id the lawyer answered to a
 short string capturing the answer. If the lawyer did not answer a particular
 question, omit that id. Do not invent answers. Do not include any other text.
 
+DEFERRED ANSWERS: when the lawyer's reply to a question says the value is not
+available yet — e.g. "to be confirmed", "to be verified", "pending", "TBC",
+"will provide later", "[AMOUNT TO BE CONFIRMED]", "leave blank" — map that id
+to exactly "{self.DEFERRED_ANSWER}". Never copy that wording as the answer
+itself, and never use "{self.DEFERRED_ANSWER}" for a question the reply does
+not address.
+
 OUTPUT FORMAT:
 {{"<id>": "<answer>", "...": "..."}}
 """
+        from app.llm.errors import is_generation_error
+
         try:
             raw = await gemini_client.generate(
                 prompt,
@@ -6909,8 +7935,13 @@ OUTPUT FORMAT:
                 max_tokens=12000,
                 response_mime_type="application/json",
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.debug("Answer mapping LLM call failed: {}", e)
+            logger.opt(exception=e).warning("drafting answer mapping call failed")
+            return {}
+        if not raw or is_generation_error(raw):
+            logger.warning("drafting answer mapping returned no usable result")
             return {}
         parsed = _parse_json_object(raw)
         if not parsed:
@@ -6982,9 +8013,11 @@ OUTPUT FORMAT:
         prompt = build_draft_translate_prompt(
             role=role,
             case_summary=case_summary,
-            draft_markdown=source_markdown,
+            # SIM-237: advocate values travel as tokens; restored below.
+            draft_markdown=_mask_turn(source_markdown) or "",
             target_language=target,
         )
+        prompt = _with_token_instruction(prompt)
         try:
             # Same long-form path as draft render (64k ceiling, thinking_level
             # LOW, auto-continuation) — a translated long rejoinder needs the
@@ -7036,6 +8069,10 @@ OUTPUT FORMAT:
         base_title_clean = re.sub(r"\s*\[[^\]]+\]\s*$", "", base_title).strip()
         new_title = f"{base_title_clean} [{target}]"
 
+        translated = normalize_if_enabled(translated)
+        # SIM-237: restore the tokens and fill any advocate slot (English
+        # labels only; a translated label is left for the lawyer).
+        translated = _fill_advocates(translated)
         # Translated drafts get their own DOCX export too.
         translate_user_id = (
             session_state.get("user_id") or case_context.get("user_id") or ""
@@ -7075,12 +8112,17 @@ OUTPUT FORMAT:
             "language": target,
             "translatedFromVersion": prev_version or 1,
             "downloadUrl": translated_download_url,
+            **_docx_delivery_fields(translated, translated_download_url),
         }
 
         session_state["draft_status"] = "ready"
         session_state["current_draft_version"] = new_version
         session_state["last_draft_markdown"] = translated
         session_state["last_draft_document"] = translated_doc
+        # SIM-230: the stored review describes the previous (untranslated)
+        # version; a translation gets no review (SIM-239: and no sources).
+        session_state.pop("last_draft_review", None)
+        session_state.pop("last_draft_sources", None)
         session_state["last_assistant_message"] = translated
         session_state["open_questions"] = []
         # Per-turn delivery flag — consumed in handle_turn so BE marks
@@ -7338,6 +8380,7 @@ OUTPUT FORMAT:
             template_text=template_text,
             lawyer_instructions=lawyer_instructions,
         )
+        prompt = _with_token_instruction(prompt)
         logger.info(
             "Template diff LLM call — template_text={} chars, markdown={} chars",
             len(template_text), len(markdown or ""),
@@ -7528,6 +8571,7 @@ OUTPUT FORMAT:
             placeholders=prompt_placeholders,
             lawyer_instructions=lawyer_instructions,
         )
+        prompt = _with_token_instruction(prompt)
         try:
             raw = await gemini_client.generate(
                 prompt,
@@ -7569,6 +8613,200 @@ OUTPUT FORMAT:
         )
         return values or None
 
+    @staticmethod
+    async def _template_map_fill(markdown: str, template_docx_bytes: bytes) -> Optional[bytes]:
+        """SIM-204: place the draft into the template; None to fall back.
+
+        The model sees the template as a map of ids (every paragraph, table
+        row and cell) and returns one operation per line; the operations are
+        applied inside the template bytes. A result that dropped the draft's
+        tables or sections is rejected so the fallback chain runs.
+        """
+        from app.llm.errors import is_generation_error
+        from app.prompts.drafting import (
+            TEMPLATE_MAP_FILL_INSTRUCTION,
+            build_template_map_fill_prompt,
+        )
+        from app.processing.docx_generator import template_fill_lost_structure
+        from app.processing.template_fidelity.docx_fill import apply_ops, parse_ops
+        from app.processing.template_fidelity.docx_map import build_map, load, map_text
+
+        try:
+            tmap_text = await asyncio.to_thread(
+                lambda: map_text(build_map(load(template_docx_bytes))))
+        except Exception as exc:
+            logger.opt(exception=exc).warning("template_fill could not read the template")
+            return None
+        prompt = _with_token_instruction(
+            build_template_map_fill_prompt(template_map=tmap_text, draft_markdown=markdown)
+        )
+        raw = await gemini_client.generate_longform(
+            prompt,
+            system_instruction=TEMPLATE_MAP_FILL_INSTRUCTION,
+            temperature=0.1,
+            max_tokens=65536,
+            thinking_level="LOW",
+            task="template_fill",
+        )
+        if not raw or is_generation_error(raw):
+            logger.warning("template_fill model call failed; falling back")
+            return None
+        ops = parse_ops(raw)
+        if not ops:
+            logger.warning("template_fill returned no operations; falling back")
+            return None
+        try:
+            out, stats = await asyncio.to_thread(apply_ops, template_docx_bytes, ops)
+        except Exception as exc:
+            logger.opt(exception=exc).warning("template_fill could not apply operations")
+            return None
+        logger.info(
+            "template_fill ops={} applied={} inserted={} rows_added={} deleted={} "
+            "unknown={} invalid={}",
+            len(ops), stats.applied, stats.inserted, stats.rows_added, stats.deleted,
+            stats.unknown, stats.invalid,
+        )
+        if stats.applied + stats.inserted + stats.rows_added == 0:
+            return None
+        try:
+            lost = await asyncio.to_thread(template_fill_lost_structure, markdown, out)
+        except Exception:
+            lost = False
+        if lost:
+            logger.info("template_fill dropped draft tables or sections; falling back")
+            return None
+        return out
+
+    @staticmethod
+    async def _fill_lost_structure(markdown: str, docx_bytes: bytes, *, route: str) -> bool:
+        """True when a template fill dropped tables/sections the draft has."""
+        from app.processing.docx_generator import template_fill_lost_structure
+
+        try:
+            lost = await asyncio.to_thread(template_fill_lost_structure, markdown, docx_bytes)
+        except Exception as exc:
+            logger.opt(exception=exc).warning("docx_export structure check failed route={}", route)
+            return False
+        if lost:
+            logger.info(
+                "docx_export route={} dropped draft tables or sections; "
+                "rendering the full draft in the template's styles",
+                route,
+            )
+        return lost
+
+    @staticmethod
+    async def _log_docx_structure(route: str, markdown: str, docx_bytes: Optional[bytes]) -> None:
+        """One count-only line per export (SIM-202). Never logs text."""
+        if not docx_bytes:
+            return
+        from app.processing.docx_generator import docx_structure
+
+        try:
+            s = await asyncio.to_thread(docx_structure, docx_bytes)
+        except Exception as exc:
+            logger.opt(exception=exc).warning("docx_export structure scan failed route={}", route)
+            return
+        logger.info(
+            "docx_export route={} tables={} placeholders={} leftover_markup={}",
+            route,
+            s["tables"],
+            count_placeholders(markdown),
+            s["leftover_markup"],
+        )
+
+    async def build_docx_from_text(
+        self,
+        *,
+        markdown: str,
+        title: str,
+        user_id: str,
+        workspace_id: str,
+        template_id: Optional[str] = None,
+        template_version: Optional[int] = None,
+        template_scope: Optional[str] = None,
+        role: Optional[str] = None,
+        format_layout: Optional[Dict[str, Any]] = None,
+    ) -> DocxBuildResult:
+        """Build and upload a Word file from existing draft Markdown (SIM-216).
+
+        ``format_layout`` is the request's chosen court/letterhead format
+        (SIM-217); it is applied exactly as on a drafting turn, through
+        :meth:`_apply_chosen_format`, so a rebuild and the chat produce the
+        same file.
+
+        Same renderer as the drafting chat (:meth:`_render_draft_docx`) and the
+        same template lookup (:meth:`_resolve_template`, version-pinned like a
+        drafting turn). Without a template, or when the template is no longer
+        held, the defaults path applies the SIM-208 standard layout inferred
+        from ``title``. Never raises except ``asyncio.CancelledError``; logs
+        exception types only, never the draft text, title or link.
+        """
+        from app.storage.draft_files import draft_bucket, upload_draft_docx
+
+        template_id = (template_id or "").strip() or None
+        template_state = "none"
+        bucket = draft_bucket()
+        if not bucket:
+            logger.warning("draft_docx_build: GCS_DOCX_BUCKET_NAME not configured")
+            return DocxBuildResult(None, "none", "upload_failed", template_state)
+
+        with version_pins():
+            tpl: Optional[Dict[str, Any]] = None
+            if template_id:
+                pin_template_version(template_id, template_version)
+                try:
+                    tpl = await self._resolve_template(
+                        user_id=user_id,
+                        request_fields={
+                            "templateId": template_id,
+                            "templateVersion": template_version,
+                            "templateScope": template_scope,
+                        },
+                        # No templateUrl on this event; a template absent from
+                        # the synced store was deleted and is not resurrected.
+                        allow_lazy_fetch=False,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "draft_docx_build: template lookup failed ({})",
+                        type(exc).__name__,
+                    )
+                    tpl = None
+                template_state = "found" if tpl else "missing"
+            layout_token = _TURN_FORMAT_LAYOUT.set(format_layout or None)
+            try:
+                docx_bytes, route = await self._render_draft_docx(
+                    markdown=markdown,
+                    draft_title=title,
+                    tpl=tpl,
+                    user_id=user_id,
+                    template_id=template_id if tpl else None,
+                    bucket=bucket,
+                    role=(role or DEFAULT_WORKSPACE_ROLE).upper(),
+                )
+                docx_bytes = await self._apply_chosen_format(docx_bytes, route=route)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "draft_docx_build: render failed ({})", type(exc).__name__
+                )
+                return DocxBuildResult(None, "none", "render_failed", template_state)
+            finally:
+                _TURN_FORMAT_LAYOUT.reset(layout_token)
+        if not docx_bytes:
+            return DocxBuildResult(None, route, "render_failed", template_state)
+
+        try:
+            url = await asyncio.to_thread(upload_draft_docx, workspace_id, docx_bytes)
+        except Exception as exc:
+            logger.warning(
+                "draft_docx_build: upload failed ({})", type(exc).__name__
+            )
+            return DocxBuildResult(None, route, "upload_failed", template_state)
+        return DocxBuildResult(url, route, None, template_state)
+
     async def _export_draft_docx(
         self,
         *,
@@ -7588,8 +8826,14 @@ OUTPUT FORMAT:
         case_facts_brief: Optional[str] = None,
         gathered_facts: Optional[Dict[str, Any]] = None,
         lawyer_instructions: Optional[str] = None,
+        finalize_docx: Optional[Callable[[bytes], Awaitable[bytes]]] = None,
     ) -> Optional[str]:
         """Render the draft Markdown into a .docx, upload to GCS, return public URL.
+
+        SIM-234: ``finalize_docx`` (the review comments) is awaited on the
+        final bytes immediately before the upload, so the file is uploaded
+        once. It returns the bytes to upload and raises nothing but
+        ``asyncio.CancelledError``, which passes through.
 
         Two paths produce the DOCX, in priority order:
 
@@ -7610,8 +8854,6 @@ OUTPUT FORMAT:
         """
         try:
             from app.core.config import settings as _settings
-            from app.processing.docx_generator import render_markdown_to_docx
-            from app.storage import gcs as _gcs
 
             bucket = getattr(_settings, "gcs_docx_bucket_name", None)
             if not bucket:
@@ -7620,177 +8862,47 @@ OUTPUT FORMAT:
                 )
                 return None
 
-            template_docx_bytes: Optional[bytes] = None
-            if tpl and tpl.get("template_docx_gcs_uri"):
-                try:
-                    b, n = _gcs.parse_gs_uri(tpl["template_docx_gcs_uri"])
-                    template_docx_bytes = await asyncio.to_thread(
-                        _gcs.download_bytes, b, n
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to fetch template skeleton from GCS "
-                        "(template={}, uri={}): {}",
-                        template_id,
-                        tpl.get("template_docx_gcs_uri"),
-                        exc,
-                    )
-                    template_docx_bytes = None
-                    # Self-heal: a 404/NoSuchKey means the skeleton file was
-                    # deleted on the backend — this cached template is an
-                    # orphan. Purge it so it stops polluting future matches.
-                    if template_id and _is_missing_object_error(exc):
-                        await self._purge_orphan_template(
-                            user_id=user_id, template_id=template_id
-                        )
-
-            # Lazy backfill: legacy templates ingested before this feature
-            # have no `template_docx_gcs_uri`. Try one re-download via the
-            # cached `source_url`; if it works, convert (PDF→DOCX) when
-            # needed and upload to GCS, then persist the URI to the
-            # template cache for next time.
-            if (
-                template_docx_bytes is None
-                and tpl
-                and (tpl.get("extension") or "").lower() in ("docx", "pdf")
-                and tpl.get("source_url")
-            ):
-                template_docx_bytes = await self._lazy_backfill_template_skeleton(
-                    tpl=tpl,
-                    user_id=user_id,
-                    template_id=template_id or "",
-                    bucket=bucket,
-                )
-
-            # ----- Choose the DOCX render path -----
-            chosen_path, dispatch_info = self._decide_render_path(
-                markdown, template_docx_bytes
-            )
-            logger.info(
-                "DOCX dispatch: path={} | template={} | tpl_len={} | md_len={}",
-                chosen_path,
-                dispatch_info["has_template"],
-                dispatch_info["tpl_text_len"],
-                dispatch_info["md_len"],
+            docx_bytes, path_used = await self._render_draft_docx(
+                markdown=markdown,
+                draft_title=draft_title,
+                tpl=tpl,
+                user_id=user_id,
+                template_id=template_id,
+                bucket=bucket,
+                role=role,
+                case_summary=case_summary,
+                case_facts_brief=case_facts_brief,
+                gathered_facts=gathered_facts,
+                lawyer_instructions=lawyer_instructions,
             )
 
-            docx_bytes: Optional[bytes] = None
-            path_used = chosen_path
+            # SIM-217: the lawyer's chosen format is applied last: its
+            # letterhead replaces the header/footer and its court block sits at
+            # the top. Its page settings win over the standard layout only;
+            # a template draft keeps the template's page layout (SIM-226).
+            # A failure ships the unformatted file.
+            docx_bytes = await self._apply_chosen_format(docx_bytes, route=path_used)
+            # SIM-237: the advocates on record in the template's own headers
+            # and footers (and any token a template model left), before
+            # SIM-234's comments so a filled slot never gets a comment.
+            docx_bytes = await self._advocate_docx_pass(docx_bytes, route=path_used)
+            # SIM-245: a revision of a commented base keeps the lawyer's
+            # comments in the rebuilt file too, before the review's.
+            docx_bytes = await _with_lawyer_comments(docx_bytes)
+            if finalize_docx is not None and docx_bytes:
+                docx_bytes = await finalize_docx(docx_bytes)
 
-            if chosen_path == "llm_diff":
-                # LLM-guided template edit. Gemini sees the template's
-                # text plus the AI's markdown and returns
-                # {keep_sections, text_edits}. We clone the template,
-                # drop unrequested catalog sections, and apply the
-                # edits in place. Template formatting (fonts, headings,
-                # alignment, numbering, tables, headers/footers, theme)
-                # is preserved byte-for-byte; only the slot text is
-                # replaced.
-                try:
-                    from app.processing.docx_template_filler import (
-                        apply_template_diff as _apply_diff,
-                    )
+            # SIM-211: filed under drafts/<workspaceId>/ (the workspace purge
+            # deletes that prefix), no title in the object name, short link.
+            from app.storage.draft_files import upload_draft_docx
 
-                    diff = await self._extract_template_diff(
-                        template_docx_bytes=template_docx_bytes,
-                        markdown=markdown,
-                        role=role or DEFAULT_WORKSPACE_ROLE,
-                        case_summary=case_summary or "",
-                        case_facts_brief=case_facts_brief or "",
-                        gathered_facts=gathered_facts or {},
-                        lawyer_instructions=lawyer_instructions,
-                    )
-                    if diff and (diff.get("text_edits")
-                                 or diff.get("keep_sections")):
-                        keep = diff.get("keep_sections") or []
-                        edits = diff.get("text_edits") or []
-                        docx_bytes = await asyncio.to_thread(
-                            _apply_diff,
-                            template_docx_bytes,
-                            keep,
-                            edits,
-                        )
-                    else:
-                        logger.warning(
-                            "LLM diff returned no usable output — "
-                            "falling back to sectional/placeholder fill"
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "LLM diff failed: {} — falling back to "
-                        "sectional/placeholder fill",
-                        exc,
-                    )
-
-                # Heuristic fallback chain — try sectional_fill /
-                # placeholder_fill before skeleton-clone so we still
-                # preserve template formatting when the LLM diff path
-                # didn't produce a result.
-                if docx_bytes is None:
-                    docx_bytes = await self._fallback_heuristic_fill(
-                        markdown=markdown,
-                        template_docx_bytes=template_docx_bytes,
-                        template_id=template_id,
-                        role=role,
-                        case_summary=case_summary,
-                        case_facts_brief=case_facts_brief,
-                        gathered_facts=gathered_facts,
-                        lawyer_instructions=lawyer_instructions,
-                    )
-                    if docx_bytes is not None:
-                        path_used = "heuristic_fill"
-
-                if docx_bytes is None:
-                    path_used = "skeleton_clone"
-
-            if path_used == "skeleton_clone":
-                # AI markdown drives content; template provides fonts,
-                # styles, theme, and (when detectable) preamble. Works
-                # for ANY template — prose, catalog, form, mixed.
-                docx_bytes = await asyncio.to_thread(
-                    render_markdown_to_docx,
-                    markdown,
-                    template_docx_bytes=template_docx_bytes,
-                    title=draft_title,
-                )
-            elif path_used == "defaults":
-                # No template — standard legal styling for AI-only drafts.
-                docx_bytes = await asyncio.to_thread(
-                    render_markdown_to_docx,
-                    markdown,
-                    template_docx_bytes=None,
-                    title=draft_title,
-                )
-
-            # Object key convention (matches the rest of the platform):
-            #   draft/{userId}/{uuid4}-{safeOriginalName}.docx
-            # A fresh UUID per upload prevents collisions across revisions
-            # and across users re-using the same draft title. The user id
-            # scopes the object to its owner for easy lifecycle policies.
-            import uuid as _uuid
-
-            safe_user = user_id or "anonymous"
-            safe_name = _safe_filename(draft_title) + ".docx"
-            file_uuid = _uuid.uuid4().hex
-            blob_name = (
-                f"{_DRAFT_GCS_PREFIX}/{safe_user}/{file_uuid}-{safe_name}"
-            )
-            await asyncio.to_thread(
-                _gcs.upload_bytes,
-                bucket,
-                blob_name,
-                docx_bytes,
-                _DOCX_MIME,
-            )
-            # V2 signed URL — long-lived (~25 years), works under UBLA.
-            # Matches the platform's TS uploader (expires 2050-01-01).
             url = await asyncio.to_thread(
-                _gcs.generate_signed_url, bucket, blob_name
+                upload_draft_docx, workspace_id, docx_bytes
             )
             logger.success(
                 "DOCX exported (user={}, workspace={}, session={}, "
                 "version={}, path={}): {}",
-                safe_user,
+                user_id or "-",
                 workspace_id or "-",
                 actionable_id or "-",
                 version,
@@ -7807,6 +8919,293 @@ OUTPUT FORMAT:
                 e,
             )
             return None
+
+    async def _render_draft_docx(
+        self,
+        *,
+        markdown: str,
+        draft_title: str,
+        tpl: Optional[Dict[str, Any]],
+        user_id: str,
+        template_id: Optional[str],
+        bucket: str,
+        role: Optional[str] = None,
+        case_summary: Optional[str] = None,
+        case_facts_brief: Optional[str] = None,
+        gathered_facts: Optional[Dict[str, Any]] = None,
+        lawyer_instructions: Optional[str] = None,
+    ) -> Tuple[Optional[bytes], str]:
+        """Render the draft Markdown into .docx bytes; return ``(bytes, route)``.
+
+        The render half of :meth:`_export_draft_docx` (see there for the
+        routes). Raises on a render failure, so callers that must tell a
+        render failure from an upload failure (``draft_file_build_request``,
+        SIM-216) can; ``_export_draft_docx`` still swallows both.
+        """
+        from app.core.config import settings as _settings
+        from app.processing.docx_generator import render_markdown_to_docx
+        from app.storage import gcs as _gcs
+
+
+        template_docx_bytes: Optional[bytes] = None
+        if tpl and tpl.get("template_docx_gcs_uri"):
+            try:
+                b, n = _gcs.parse_gs_uri(tpl["template_docx_gcs_uri"])
+                template_docx_bytes = await asyncio.to_thread(
+                    _gcs.download_bytes, b, n
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to fetch template skeleton from GCS "
+                    "(template={}, uri={}): {}",
+                    template_id,
+                    tpl.get("template_docx_gcs_uri"),
+                    exc,
+                )
+                template_docx_bytes = None
+                # Self-heal: a 404/NoSuchKey means the skeleton file was
+                # deleted on the backend — this cached template is an
+                # orphan. Purge it so it stops polluting future matches.
+                if template_id and _is_missing_object_error(exc):
+                    await self._purge_orphan_template(
+                        user_id=user_id, template_id=template_id
+                    )
+
+        # Lazy backfill: legacy templates ingested before this feature
+        # have no `template_docx_gcs_uri`. Try one re-download via the
+        # cached `source_url`; if it works, convert (PDF→DOCX) when
+        # needed and upload to GCS, then persist the URI to the
+        # template cache for next time.
+        if (
+            template_docx_bytes is None
+            and tpl
+            and (tpl.get("extension") or "").lower() in ("docx", "pdf", "doc")
+            and tpl.get("source_url")
+        ):
+            template_docx_bytes = await self._lazy_backfill_template_skeleton(
+                tpl=tpl,
+                user_id=user_id,
+                template_id=template_id or "",
+                bucket=bucket,
+            )
+
+        # ----- Choose the DOCX render path -----
+        chosen_path, dispatch_info = self._decide_render_path(
+            markdown, template_docx_bytes
+        )
+        logger.info(
+            "DOCX dispatch: path={} | template={} | tpl_len={} | md_len={}",
+            chosen_path,
+            dispatch_info["has_template"],
+            dispatch_info["tpl_text_len"],
+            dispatch_info["md_len"],
+        )
+
+        docx_bytes: Optional[bytes] = None
+        path_used = chosen_path
+
+        # SIM-237: the template routes send the draft to a model. It goes
+        # masked; a token the model writes into the file is restored by the
+        # advocate pass in _export_draft_docx. Identity without advocates
+        # (always, for draft_file_build_request).
+        model_markdown = _mask_turn(markdown) or ""
+        model_facts = _mask_values(gathered_facts or {})
+        model_instructions = _mask_turn(lawyer_instructions)
+
+        # SIM-204: write the draft into the template paragraph by
+        # paragraph (every edit keeps that paragraph's own format). Any
+        # failure falls through to the llm_diff chain below.
+        if chosen_path == "llm_diff" and getattr(_settings, "template_fill_v2", False):
+            docx_bytes = await self._template_map_fill(model_markdown, template_docx_bytes)
+            if docx_bytes is not None:
+                path_used = "template_fill"
+
+        if chosen_path == "llm_diff" and docx_bytes is None:
+            # LLM-guided template edit. Gemini sees the template's
+            # text plus the AI's markdown and returns
+            # {keep_sections, text_edits}. We clone the template,
+            # drop unrequested catalog sections, and apply the
+            # edits in place. Template formatting (fonts, headings,
+            # alignment, numbering, tables, headers/footers, theme)
+            # is preserved byte-for-byte; only the slot text is
+            # replaced.
+            try:
+                from app.processing.docx_template_filler import (
+                    apply_template_diff as _apply_diff,
+                )
+
+                diff = await self._extract_template_diff(
+                    template_docx_bytes=template_docx_bytes,
+                    markdown=model_markdown,
+                    role=role or DEFAULT_WORKSPACE_ROLE,
+                    case_summary=case_summary or "",
+                    case_facts_brief=case_facts_brief or "",
+                    gathered_facts=model_facts,
+                    lawyer_instructions=model_instructions,
+                )
+                if diff and (diff.get("text_edits")
+                             or diff.get("keep_sections")):
+                    keep = diff.get("keep_sections") or []
+                    edits = diff.get("text_edits") or []
+                    docx_bytes = await asyncio.to_thread(
+                        _apply_diff,
+                        template_docx_bytes,
+                        keep,
+                        edits,
+                    )
+                else:
+                    logger.warning(
+                        "LLM diff returned no usable output — "
+                        "falling back to sectional/placeholder fill"
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "LLM diff failed: {} — falling back to "
+                    "sectional/placeholder fill",
+                    exc,
+                )
+
+            # SIM-202: the diff only edits the template's own text, so a
+            # table or section the draft added never reaches the file.
+            # When the filled template lost structure the draft has,
+            # render the full draft in the template's styles instead.
+            lost_structure = False
+            if docx_bytes is not None and normalization_enabled():
+                lost_structure = await self._fill_lost_structure(
+                    markdown, docx_bytes, route="llm_diff"
+                )
+                if lost_structure:
+                    docx_bytes = None
+
+            # Heuristic fallback chain — try sectional_fill /
+            # placeholder_fill before skeleton-clone so we still
+            # preserve template formatting when the LLM diff path
+            # didn't produce a result.
+            if docx_bytes is None and not lost_structure:
+                docx_bytes = await self._fallback_heuristic_fill(
+                    markdown=model_markdown,
+                    template_docx_bytes=template_docx_bytes,
+                    template_id=template_id,
+                    role=role,
+                    case_summary=case_summary,
+                    case_facts_brief=case_facts_brief,
+                    gathered_facts=model_facts,
+                    lawyer_instructions=model_instructions,
+                )
+                if docx_bytes is not None:
+                    path_used = "heuristic_fill"
+                    if normalization_enabled() and await self._fill_lost_structure(
+                        markdown, docx_bytes, route="heuristic_fill"
+                    ):
+                        docx_bytes = None
+
+            if docx_bytes is None:
+                path_used = "skeleton_clone"
+
+        if path_used == "skeleton_clone":
+            # AI markdown drives content; template provides fonts,
+            # styles, theme, and (when detectable) preamble. Works
+            # for ANY template — prose, catalog, form, mixed.
+            docx_bytes = await asyncio.to_thread(
+                render_markdown_to_docx,
+                markdown,
+                template_docx_bytes=template_docx_bytes,
+                title=draft_title,
+            )
+        elif path_used == "defaults":
+            # No template — standard legal styling for AI-only drafts.
+            docx_bytes = await asyncio.to_thread(
+                render_markdown_to_docx,
+                markdown,
+                template_docx_bytes=None,
+                title=draft_title,
+            )
+
+        await self._log_docx_structure(path_used, markdown, docx_bytes)
+        return docx_bytes, path_used
+
+    async def _apply_chosen_format(
+        self, docx_bytes: Optional[bytes], *, route: str
+    ) -> Optional[bytes]:
+        """Apply the turn's chosen court/letterhead format (SIM-217).
+
+        Never loses the draft: any failure logs and returns the file as it
+        was. Logs one summary line of counts and enum values only.
+
+        SIM-226: every route except ``defaults`` built the file from an
+        uploaded template, so the template's own page layout is kept and the
+        format adds only its letterhead/court block, watermark and page number.
+        """
+        format_layout = _TURN_FORMAT_LAYOUT.get()
+        if not docx_bytes:
+            return docx_bytes
+        if not format_layout:
+            if route != "defaults":
+                docx_bytes = await self._repair_template_page_numbers(docx_bytes, route=route)
+            return docx_bytes
+        try:
+            from app.processing.draft_format import apply_format_layout, summary_fields
+            from app.processing.format_images import fetch_format_image
+
+            result = await asyncio.to_thread(
+                apply_format_layout,
+                docx_bytes,
+                format_layout,
+                fetch_image=fetch_format_image,
+                keep_body_layout=route != "defaults",
+            )
+        except asyncio.CancelledError:
+            logger.warning("draft_format cancelled route={}", route)
+            raise
+        except Exception as exc:
+            logger.opt(exception=exc).error(
+                "draft_format failed route={}; uploading the unformatted file", route
+            )
+            return docx_bytes
+        f = summary_fields(result)
+        logger.info(
+            "draft_format applied route={} type={} page={} watermark={} page_number={} "
+            "letterhead_blocks={} court_blocks={} court_duplicates={} images_ok={} "
+            "images_failed={} unknown_keys={} [{}] invalid={} body_layout={} "
+            "body_skipped={} page_numbers_repaired={}",
+            route,
+            f["type"],
+            f["page"],
+            f["watermark"],
+            f["page_number"],
+            f["letterhead_blocks"],
+            f["court_blocks"],
+            f["court_duplicates"],
+            f["images_ok"],
+            f["images_failed"],
+            f["unknown_keys"],
+            f["unknown_names"],
+            f["invalid"],
+            f["body_layout"],
+            f["body_skipped"],
+            f["page_numbers_repaired"],
+        )
+        return result.docx_bytes
+
+    async def _repair_template_page_numbers(self, docx_bytes: bytes, *, route: str) -> bytes:
+        """SIM-229: a template draft with no format chosen still gets its
+        flattened "Page X of Y" footer re-linked. Never loses the draft."""
+        try:
+            from app.processing.draft_format import repair_frozen_page_numbers_bytes
+
+            fixed_bytes, fixed = await asyncio.to_thread(
+                repair_frozen_page_numbers_bytes, docx_bytes
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.opt(exception=exc).warning(
+                "page number repair failed route={}; keeping the file as built", route
+            )
+            return docx_bytes
+        if fixed:
+            logger.info("page number repair route={} paragraphs={}", route, fixed)
+        return fixed_bytes
 
     async def _lazy_backfill_template_skeleton(
         self,
@@ -7852,6 +9251,13 @@ OUTPUT FORMAT:
                     user_id=user_id, template_id=template_id
                 )
             return None
+
+        # SIM-228: a .doc becomes its .docx before it is stored.
+        if ext == "doc":
+            converted = await _convert_doc_template(content)
+            if not converted:
+                return None
+            content = converted
 
         # PDFs need conversion before we can store them as an editable
         # DOCX skeleton. Conversion is best-effort; on failure we abort
@@ -7927,6 +9333,75 @@ OUTPUT FORMAT:
 
     # ------------------------------------------------------------------ render
 
+    async def _export_tracked_revision(
+        self,
+        *,
+        base_docx: bytes,
+        base_markdown: str,
+        revised_markdown: str,
+        workspace_id: str,
+        finalize_docx: Optional[Callable[[bytes], Awaitable[bytes]]] = None,
+    ) -> Tuple[Optional[str], bool, str]:
+        """Upload the lawyer's file with the revision as tracked changes.
+
+        SIM-234: ``finalize_docx`` runs on the tracked bytes just before the
+        upload (see :meth:`_export_draft_docx`).
+
+        Returns ``(download_url, tracked_changes, reason)``. ``download_url``
+        is None on every fallback (the caller then builds the clean file);
+        ``reason`` is a fixed code. One ``draft_tracked_changes`` line.
+        """
+        from app.core.config import settings as _settings
+        from app.processing.docx_track_changes import build_tracked_revision
+        from app.storage.draft_files import draft_bucket, upload_draft_docx
+
+        ratio = float(getattr(_settings, "draft_tracked_changes_max_changed_ratio", 0.4))
+        # Compare like with like: the base goes through the same
+        # post-processing as the delivered revision, so the normaliser's
+        # repairs or a totals marker are never shown as the AI's edits.
+        base_for_diff = _check_totals(normalize_if_enabled(base_markdown))
+        result = None
+        reason = "error"
+        url: Optional[str] = None
+        try:
+            if not draft_bucket():
+                reason = "no_bucket"
+            else:
+                result = await asyncio.to_thread(
+                    build_tracked_revision,
+                    base_docx,
+                    base_for_diff,
+                    revised_markdown,
+                    max_changed_ratio=ratio,
+                )
+                reason = result.reason
+                if result.docx is not None:
+                    data = result.docx
+                    # SIM-245: the lawyer's comments, before the review's.
+                    data = await _with_lawyer_comments(data)
+                    if finalize_docx is not None:
+                        data = await finalize_docx(data)
+                    url = await asyncio.to_thread(upload_draft_docx, workspace_id, data)
+        except asyncio.CancelledError:
+            logger.warning("draft_tracked_changes cancelled")
+            raise
+        except Exception as exc:
+            logger.warning("draft_tracked_changes failed: {}", type(exc).__name__)
+            reason = "upload_failed" if result is not None and result.docx is not None else "error"
+            url = None
+        tracked = bool(url) and result is not None and result.has_changes
+        logger.info(
+            "draft_tracked_changes outcome={} inserted={} deleted={} changed_blocks={} "
+            "unmatched={} reason={}",
+            "applied" if url else "fallback",
+            result.inserted if result else 0,
+            result.deleted if result else 0,
+            result.changed_blocks if result else 0,
+            result.unmatched if result else 0,
+            reason,
+        )
+        return url, tracked, reason
+
     async def _render_and_attach(
         self,
         *,
@@ -7958,6 +9433,13 @@ OUTPUT FORMAT:
             "template" if template_id else "blank"
         )
         mode = mode_override or source_value or "blank"
+        # SIM-220: a revision of the lawyer's own file (base adopted this
+        # turn) is delivered as tracked changes when the setting is on.
+        revision_base = (
+            _TURN_REVISION_BASE.get()
+            if mode == "revision" and _tracked_revisions_enabled()
+            else None
+        )
 
         # Template tone / filing context — drives the draft's voice (template
         # tone wins over the default register). Prefer the values carried in
@@ -8000,18 +9482,22 @@ OUTPUT FORMAT:
         new_version = prev_version + 1
         session_state["draft_status"] = "revising" if mode == "revision" else "ready"
 
+        # SIM-237: advocates' values reach the render only as tokens (the
+        # previous draft or revision base, gathered values, the lawyer's
+        # words); the slot-label instruction carries labels, never values.
+        advocate_ctx = _turn_advocate_ctx()
         prompt = build_draft_render_prompt(
             role=role,
             case_summary=case_summary,
             case_facts_brief=case_facts,
             template_name=template_name,
             template_text=template_text,
-            gathered_facts_json=json.dumps(gathered, ensure_ascii=False),
+            gathered_facts_json=json.dumps(_mask_values(gathered), ensure_ascii=False),
             draft_title=draft_title,
-            lawyer_instructions=lawyer_instructions,
+            lawyer_instructions=_mask_turn(lawyer_instructions),
             mode=mode,
-            previous_draft_markdown=session_state.get("last_draft_markdown") or None,
-            revision_instruction=revision_instruction,
+            previous_draft_markdown=_mask_turn(session_state.get("last_draft_markdown")) or None,
+            revision_instruction=_mask_turn(revision_instruction),
             template_tone=template_tone or None,
             filing_context=filing_context or None,
             draft_depth=draft_depth or None,
@@ -8025,18 +9511,27 @@ OUTPUT FORMAT:
                 or session_state.get("template_document_type")
                 or ""
             ),
+            advocate_slot_labels=advocate_ctx is not None,
         )
+        prompt = _with_token_instruction(prompt)
+        if revision_base is not None:
+            # Untouched text must come back verbatim, or every rewording the
+            # model allows itself shows up as a suggested change.
+            prompt = f"{prompt}\n\n{TRACKED_REVISION_VERBATIM_INSTRUCTION}"
         try:
             # LOW thinking preserves the full 64k output budget for draft text;
             # MEDIUM/HIGH consumes ~60k on reasoning leaving only ~2-3k visible,
             # causing truncation. Matches the profile/kickoff long-form paths.
             # Falls back to legacy generate() if SDK absent.
+            # Stable route key: LLM_ROUTES={"draft_render": [...]} can send the
+            # draft itself to a stronger model without moving chat or panels.
             raw = await gemini_client.generate_longform(
                 prompt,
                 system_instruction=DRAFT_RENDER_INSTRUCTION,
                 temperature=0.35,
                 max_tokens=65536,
                 thinking_level="LOW",
+                task="draft_render",
             )
         except Exception as e:
             logger.error("Draft render LLM call failed: {}", e)
@@ -8055,6 +9550,14 @@ OUTPUT FORMAT:
                 "you have provided and try again."
             )
             return session_state
+        # SIM-202: repair tables, escaped placeholders, deep headings and
+        # rules before anything compares, stores or renders the draft — the
+        # regressed-value restore below matches on clean ``<Label>`` tokens.
+        markdown = normalize_if_enabled(markdown)
+        # SIM-237: restore tokens and fill the advocate slots BEFORE the
+        # regressed-value restore, so a filled slot is never "restored" from
+        # an older line and the restore sees the same values as the draft.
+        markdown = _fill_advocates(markdown)
 
         # Re-render safety net: a revision/re-render must never re-blank a field
         # that was already filled (e.g. fill the execution date and lose the
@@ -8076,12 +9579,12 @@ OUTPUT FORMAT:
         # reverting to English. Non-fatal: on failure the English revision ships.
         _active_lang = (session_state.get("draft_language") or "").strip()
         if _active_lang and _active_lang.lower() not in ("", "english"):
-            _tr_prompt = build_draft_translate_prompt(
+            _tr_prompt = _with_token_instruction(build_draft_translate_prompt(
                 role=role,
                 case_summary=case_summary,
-                draft_markdown=markdown,
+                draft_markdown=_mask_turn(markdown) or "",
                 target_language=_active_lang,
-            )
+            ))
             try:
                 _tr_raw = await gemini_client.generate_longform(
                     _tr_prompt,
@@ -8126,6 +9629,12 @@ OUTPUT FORMAT:
                 "sequence in the rendered draft",
                 _renumbered,
             )
+        # Re-translation is another model pass; normalise once more (idempotent).
+        markdown = normalize_if_enabled(markdown)
+        # SIM-209: the model never does arithmetic — re-add every table total.
+        markdown = _check_totals(markdown)
+        # SIM-237: again after the last model pass (re-translation); idempotent.
+        markdown = _fill_advocates(markdown)
 
         # Generate the .docx artifact, upload to GCS, and collect the
         # download URL. Any failure here is non-fatal — markdown still
@@ -8133,21 +9642,227 @@ OUTPUT FORMAT:
         # omitted. Case context is forwarded so the placeholder-fill
         # path (when the template uses [bracket]-style slots) can map
         # each slot to a value from the lawyer's gathered facts.
-        download_url: Optional[str] = await self._export_draft_docx(
-            markdown=markdown,
-            draft_title=draft_title,
-            tpl=tpl,
-            user_id=user_id,
-            template_id=template_id,
-            workspace_id=session_state.get("workspace_id") or "",
-            actionable_id=session_state.get("actionable_id") or "",
-            version=new_version,
-            role=role,
-            case_summary=case_summary,
-            case_facts_brief=case_facts,
-            gathered_facts=gathered,
-            lawyer_instructions=lawyer_instructions,
+        # SIM-220: on a revision of the lawyer's own file, the file comes back
+        # with the AI's edits as tracked changes. Any fallback builds the
+        # clean file below, exactly as SIM-219 does.
+        async def _export(
+            finalize: Optional[Callable[[bytes], Awaitable[bytes]]] = None,
+        ) -> Tuple[Optional[str], bool, Optional[str]]:
+            url: Optional[str] = None
+            tracked = False
+            reason: Optional[str] = None
+            # SIM-234: the review-comments hook, only when the flag is on.
+            hook = {"finalize_docx": finalize} if finalize is not None else {}
+            if revision_base is not None:
+                url, tracked, reason = await self._export_tracked_revision(
+                    base_docx=revision_base[0],
+                    base_markdown=revision_base[1],
+                    revised_markdown=markdown,
+                    workspace_id=session_state.get("workspace_id") or "",
+                    **hook,
+                )
+            elif mode == "revision" and _TURN_REVISION_BASE.get() is not None:
+                logger.info(
+                    "draft_tracked_changes outcome=off inserted=0 deleted=0 "
+                    "changed_blocks=0 unmatched=0 reason=setting_off"
+                )
+            if url is None:
+                url = await self._export_draft_docx(
+                    markdown=markdown,
+                    draft_title=draft_title,
+                    tpl=tpl,
+                    user_id=user_id,
+                    template_id=template_id,
+                    workspace_id=session_state.get("workspace_id") or "",
+                    actionable_id=session_state.get("actionable_id") or "",
+                    version=new_version,
+                    role=role,
+                    case_summary=case_summary,
+                    case_facts_brief=case_facts,
+                    gathered_facts=gathered,
+                    lawyer_instructions=lawyer_instructions,
+                    **hook,
+                )
+            return url, tracked, reason
+
+        template_document_type = (
+            (tpl or {}).get("document_type")
+            or session_state.get("template_document_type")
+            or ""
         )
+        document_class = infer_document_class(draft_title, template_document_type)
+        stray = (
+            _unsupported_draft_citations(markdown)
+            if document_class == DOC_CLASS_CORRESPONDENCE
+            else []
+        )
+
+        # SIM-230: the review runs alongside the export, both awaited by this
+        # turn (no detached task), so a cancelled turn cancels both.
+        # SIM-234: with the comments flag on, the export waits for the review
+        # just before its upload (``_annotate``), so the file is uploaded once,
+        # with the review's comments in it.
+        review: Optional[Dict[str, Any]] = None
+        comments_on = False
+        comments_state: Dict[str, Any] = {}
+        # SIM-239: the sources of the draft's dates and amounts, matched in
+        # code against the stored evidence, alongside the review and bounded
+        # by DRAFT_SOURCES_TIMEOUT_SECONDS. Turn-local, never detached.
+        sources_on = _draft_sources_enabled()
+        sources: Optional[Dict[str, Any]] = None
+        sources_state: Dict[str, Any] = {}
+
+        async def _bounded_sources() -> Optional[Dict[str, Any]]:
+            from app.core.config import settings as _settings
+            from app.rag.draft_sources import OUTCOME_TIMEOUT, draft_sources, log_outcome
+
+            timeout = float(getattr(_settings, "draft_sources_timeout_seconds", 8.0) or 0)
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(timeout if timeout > 0 else None):
+                    return await draft_sources(
+                        markdown,
+                        workspace_id=(
+                            session_state.get("workspace_id")
+                            or case_context.get("workspace_id") or ""
+                        ),
+                        version=new_version,
+                        gathered_facts=gathered if isinstance(gathered, dict) else {},
+                        is_filled=self._is_filled_value,
+                        draft_language=session_state.get("draft_language"),
+                    )
+            except TimeoutError:
+                log_outcome(OUTCOME_TIMEOUT, int((time.monotonic() - started) * 1000))
+                return None
+
+        if _draft_review_enabled():
+            from app.langgraph.draft_review import pop_comment_anchors, review_draft
+
+            comments_on = _review_comments_enabled()
+            loop = asyncio.get_running_loop()
+            review_ready: asyncio.Future = loop.create_future()
+
+            async def _review() -> Optional[Dict[str, Any]]:
+                ready: Tuple[Optional[Dict[str, Any]], Dict[str, str]] = (None, {})
+                sources_task = asyncio.ensure_future(_bounded_sources()) if sources_on else None
+                try:
+                    r = await review_draft(
+                        markdown=markdown,
+                        version=new_version,
+                        role=role,
+                        draft_title=draft_title,
+                        document_type=template_document_type,
+                        document_class=document_class,
+                        structure_outline=session_state.get("structure_outline") or [],
+                        interactive_variables=(tpl or {}).get("interactive_variables") or [],
+                        gathered_facts=gathered if isinstance(gathered, dict) else {},
+                        is_filled=self._is_filled_value,
+                        unsupported_citations=stray,
+                        citation_budget=_CORRESPONDENCE_CITATION_BUDGET,
+                        template_tone=template_tone,
+                        filing_context=filing_context,
+                        guardrail_level=guardrail_level,
+                        case_summary=case_summary,
+                        case_facts_brief=case_facts,
+                        applicable_laws_brief=case_context.get("applicable_laws_brief") or "",
+                        draft_language=session_state.get("draft_language"),
+                        **_advocate_review_kwargs((tpl or {}).get("interactive_variables")),
+                    )
+                    if sources_task is not None:
+                        # SIM-239: merged before the anchors are popped (ids
+                        # are renumbered) and before the comments are written.
+                        found = await sources_task
+                        sources_state["result"] = found
+                        if r is not None and found:
+                            from app.langgraph.draft_review import add_findings
+                            from app.rag.draft_sources import unsourced_finding
+
+                            finding = unsourced_finding(found.get("items") or [])
+                            if finding:
+                                r = add_findings(r, [finding])
+                    # Anchors are internal: removed before anything stores
+                    # or emits the review, whether or not the flag is on.
+                    ready = (r, pop_comment_anchors(r) if r else {})
+                    return r
+                except asyncio.CancelledError:
+                    if not review_ready.done():
+                        review_ready.cancel()
+                    raise
+                finally:
+                    if sources_task is not None and not sources_task.done():
+                        sources_task.cancel()
+                    if not review_ready.done():
+                        review_ready.set_result(ready)
+
+            async def _annotate(docx: bytes) -> bytes:
+                # Awaited once; a tracked-path fallback calls the hook again
+                # on the bytes actually uploaded and does not wait again.
+                r, anchors = await review_ready
+                if not r:
+                    comments_state.update(result=None, ms=0)
+                    return docx
+                started = loop.time()
+                fact_args: List[Any] = []
+                found = sources_state.get("result")
+                if found and _draft_sources_comments_enabled():
+                    from app.rag.draft_sources import fact_comment_items
+
+                    facts = fact_comment_items(markdown, found.get("items") or [])
+                    if facts:
+                        fact_args.append(facts)
+                try:
+                    res = await asyncio.to_thread(
+                        _annotate_with_review, docx, r, anchors, *fact_args
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("draft_review_comments hook failed: {}", type(exc).__name__)
+                    res = None
+                # Last call wins: it describes the file that was uploaded.
+                comments_state.update(
+                    result=res, ms=int((loop.time() - started) * 1000), failed=res is None,
+                )
+                return res.docx if res is not None else docx
+
+            (download_url, tracked_changes, tracked_reason), review = await asyncio.gather(
+                _export(_annotate if comments_on else None),
+                _review(),
+            )
+            sources = sources_state.get("result")
+        elif sources_on:
+            # SIM-239: sources without a review: no review item, no comments.
+            (download_url, tracked_changes, tracked_reason), sources = await asyncio.gather(
+                _export(), _bounded_sources(),
+            )
+        else:
+            download_url, tracked_changes, tracked_reason = await _export()
+        if comments_on:
+            res = comments_state.get("result")
+            in_document = bool(
+                review is not None and download_url and res is not None
+                and res.applied and res.placed >= 1
+            )
+            if in_document:
+                review["inDocument"] = True
+            logger.info(
+                "draft_review_comments outcome={} placed={} suggestions={} placeholders={} "
+                "anchor_quote={} anchor_location={} anchor_marker={} fallback={} "
+                "limit_hit={} in_document={} ms={} facts={} facts_unplaced={}",
+                "error" if comments_state.get("failed") else _comments_outcome_code(res),
+                res.placed if res is not None else 0,
+                res.suggestions if res is not None else 0,
+                res.placeholders if res is not None else 0,
+                res.anchor_quote if res is not None else 0,
+                res.anchor_location if res is not None else 0,
+                res.anchor_marker if res is not None else 0,
+                res.fallback if res is not None else 0,
+                "yes" if res is not None and res.limit_hit else "no",
+                "yes" if in_document else "no",
+                comments_state.get("ms", 0),
+                getattr(res, "facts", 0) if res is not None else 0,
+                getattr(res, "facts_unplaced", 0) if res is not None else 0,
+            )
 
         draft_document = {
             "title": draft_title,
@@ -8159,7 +9874,10 @@ OUTPUT FORMAT:
             "sourceType": source_value,
             "wordCount": _word_count(markdown),
             "downloadUrl": download_url,
+            **_docx_delivery_fields(markdown, download_url),
         }
+        if tracked_changes:
+            draft_document["trackedChanges"] = True
         # Log any slots that survived as unfilled placeholders — diagnostic
         # only; the draft ships regardless and the lawyer can fill gaps in a
         # follow-up turn. Not surfaced in the user-facing message.
@@ -8176,13 +9894,7 @@ OUTPUT FORMAT:
         # a notice stacked with sections is the regression this class exists to
         # prevent. Log-only — the draft ships either way and the lawyer stays
         # in control of the document's content.
-        if infer_document_class(
-            draft_title,
-            (tpl or {}).get("document_type")
-            or session_state.get("template_document_type")
-            or "",
-        ) == DOC_CLASS_CORRESPONDENCE:
-            stray = _unsupported_draft_citations(markdown)
+        if document_class == DOC_CLASS_CORRESPONDENCE:
             if len(stray) > _CORRESPONDENCE_CITATION_BUDGET:
                 logger.warning(
                     "Correspondence draft carries {} non-load-bearing "
@@ -8197,7 +9909,26 @@ OUTPUT FORMAT:
         session_state["current_draft_version"] = new_version
         session_state["last_draft_markdown"] = markdown
         session_state["last_draft_document"] = draft_document
+        if review is not None:
+            # Saved with the session (drafting_session cache kind, erased by
+            # the workspace purge); echoed while this version is on screen.
+            session_state["last_draft_review"] = review
+        else:
+            session_state.pop("last_draft_review", None)
+        if sources is not None:
+            # SIM-239: same record and echo rule as the review.
+            session_state["last_draft_sources"] = {
+                "version": new_version, "items": sources.get("items") or [],
+            }
+        else:
+            session_state.pop("last_draft_sources", None)
         session_state["last_assistant_message"] = markdown
+        if tracked_reason == TRACKED_REASON_TOO_MANY:
+            # Tell the lawyer why this revision is a clean file, not
+            # suggested changes. Technical fallbacks are only logged.
+            session_state["last_assistant_message"] = (
+                f"{markdown}\n\n{TRACKED_FALLBACK_NOTICE}"
+            )
         session_state["open_questions"] = []
         # Transient flag — true ONLY on the turn that just produced a draft
         # body, so BE can distinguish draft delivery from acknowledgements /
@@ -8228,6 +9959,9 @@ OUTPUT FORMAT:
                 "document you would like me to draft and I will get started."
             )
             return session_state
+        # Drafts stored before SIM-202 are repaired on their next export.
+        markdown = normalize_if_enabled(markdown)
+        session_state["last_draft_markdown"] = markdown
 
         draft_title = session_state.get("draft_title") or "Final Draft"
         template_id: Optional[str] = session_state.get("template_id")
@@ -8297,10 +10031,15 @@ OUTPUT FORMAT:
             "sourceType": source_value,
             "wordCount": _word_count(markdown),
             "downloadUrl": download_url,
+            **_docx_delivery_fields(markdown, download_url),
         }
         session_state["draft_status"] = "ready"
         session_state["current_draft_version"] = new_version
         session_state["last_draft_document"] = draft_document
+        # SIM-230: a re-export is a new version with no review of its own
+        # (SIM-239: and no sources).
+        session_state.pop("last_draft_review", None)
+        session_state.pop("last_draft_sources", None)
         session_state["last_assistant_message"] = markdown
         session_state["open_questions"] = []
         session_state["_draft_just_delivered"] = True
@@ -8856,7 +10595,17 @@ OUTPUT FORMAT:
                 lines.append(_fmt(counter, q))
                 counter += 1
             blocks.append("\n".join(lines))
+        if blocks:
+            blocks.append(self._PLACEHOLDER_HINT)
         return "\n\n".join(blocks)
+
+    # Tells the lawyer how to get the draft without every answer, so an
+    # unanswerable list is never a dead end.
+    _PLACEHOLDER_HINT = (
+        "_Don't have some of these yet? Answer what you can and say \"to be "
+        "confirmed\" for the rest, or reply **proceed**, and I will draft now "
+        "with clearly marked placeholders._"
+    )
 
     def _merge_full_questions_into_message(
         self,

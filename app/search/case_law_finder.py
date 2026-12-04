@@ -22,7 +22,7 @@ the case-laws path share identical scraping behaviour.
 
 import asyncio
 from html import unescape
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 import re
 
@@ -53,6 +53,78 @@ _WS_RE = re.compile(r"[ \t\r\f\v]+")
 _BLANKLINES_RE = re.compile(r"\n\s*\n\s*\n+")
 
 
+def citation_in_text(citation: str, judgment_text: str) -> Optional[bool]:
+    """Whether a reporter citation such as "(2014) 9 SCC 129" appears in the
+    judgment text, compared on its year, volume, reporter and page. None when
+    there is no citation to check.
+
+    Moved here from the Case Laws handler (SIM-238), unchanged; the draft
+    citation check tries it as one of its renderings."""
+    # Reporters are printed with or without dots ("SCC" / "S.C.C."): compare
+    # without them.
+    parts = re.findall(r"[A-Za-z]+|\d+", (citation or "").replace(".", ""))
+    if len(parts) < 3:
+        return None
+    haystack = re.sub(r"\s+", " ", (judgment_text or "").replace(".", "")).lower()
+    pattern = r"\W*".join(re.escape(p.lower()) for p in parts)
+    return bool(re.search(pattern, haystack))
+
+
+def _clean_judgment_html(html: str, max_chars: int) -> str:
+    text = _TAG_RE.sub(" ", html or "")
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = unescape(text)
+    text = _WS_RE.sub(" ", text)
+    text = _BLANKLINES_RE.sub("\n\n", text).strip()
+    if len(text) > max_chars:
+        text = text[:max_chars]
+    return text
+
+
+async def _fetch_judgment_raw(url: str) -> Tuple[str, int, Optional[BaseException]]:
+    """One GET of a judgment page: ``(html, http_status, error)``.
+
+    ``http_status`` is 0 when no response arrived (``error`` says why). Logs
+    nothing: each caller decides what it may log.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            res = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            if res.status_code >= 400:
+                return "", int(res.status_code), None
+            return res.text or "", int(res.status_code), None
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        return "", 0, e
+
+
+async def fetch_judgment_text_with_status(
+    url: str, *, max_chars: int = 14000
+) -> Tuple[str, bool, int]:
+    """Like :func:`fetch_judgment_text_checked`, plus the HTTP status (0 when
+    no response arrived), so a caller can tell throttling (429/503) apart.
+    Logs at most a DEBUG status code, never the URL (SIM-238)."""
+    if not url:
+        return "", False, 0
+    html, status, error = await _fetch_judgment_raw(url)
+    if error is not None or status >= 400:
+        logger.debug("Case-law fetch (checked) failed status={} error={}", status,
+                     type(error).__name__ if error is not None else "none")
+        return "", False, status
+    return _clean_judgment_html(html, max_chars), True, status
+
+
+async def fetch_judgment_text_checked(url: str, *, max_chars: int = 14000) -> Tuple[str, bool]:
+    """Fetch a judgment page: ``(text, answered)`` (SIM-238).
+
+    ``answered`` is False on a network error or an HTTP error status, so a
+    caller can tell "the page says nothing" from "the page could not be read".
+    """
+    text, ok, _status = await fetch_judgment_text_with_status(url, max_chars=max_chars)
+    return text, ok
+
+
 async def fetch_judgment_text(url: str, *, max_chars: int = 14000) -> str:
     """Fetch a judgment/source page and return cleaned, readable text.
 
@@ -64,56 +136,22 @@ async def fetch_judgment_text(url: str, *, max_chars: int = 14000) -> str:
     """
     if not url:
         return ""
-    try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            res = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-            if res.status_code >= 400:
-                logger.warning(
-                    "Case-law fetch: {} returned {}", url[:80], res.status_code
-                )
-                return ""
-            html = res.text or ""
-    except Exception as e:
-        logger.warning("Case-law fetch failed for {}: {}", url[:80], e)
+    html, status, error = await _fetch_judgment_raw(url)
+    if error is not None:
+        logger.warning("Case-law fetch failed for {}: {}", url[:80], error)
         return ""
-
-    text = _TAG_RE.sub(" ", html)
-    text = _HTML_TAG_RE.sub(" ", text)
-    text = unescape(text)
-    text = _WS_RE.sub(" ", text)
-    text = _BLANKLINES_RE.sub("\n\n", text).strip()
-    if len(text) > max_chars:
-        text = text[:max_chars]
-    return text
+    if status >= 400:
+        logger.warning(
+            "Case-law fetch: {} returned {}", url[:80], status
+        )
+        return ""
+    return _clean_judgment_html(html, max_chars)
 
 
-async def scrape_indiankanoon(query: str, *, limit: int = 8) -> List[Dict[str, str]]:
-    """Search Indian Kanoon directly and return lightweight result rows.
-
-    Returns ``[{"title", "url", "snippet"}]`` (snippet empty — the listing page
-    does not expose reliable snippets). Returns ``[]`` on any HTTP/parse error so
-    callers can fall back to other sources.
-    """
-    if not query.strip():
-        return []
-    search_url = f"https://indiankanoon.org/search/?formInput={quote_plus(query)}"
-    logger.debug("Case-law search: Indian Kanoon query ({} chars)", len(query))
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            res = await client.get(search_url, headers={"User-Agent": "Mozilla/5.0"})
-            if res.status_code >= 400:
-                logger.warning(
-                    "Case-law search: Indian Kanoon status {}", res.status_code
-                )
-                return []
-            html = res.text or ""
-    except Exception as e:
-        logger.warning("Case-law search: Indian Kanoon failed: {}", e)
-        return []
-
+def _parse_kanoon_results(html: str, limit: int) -> List[Dict[str, str]]:
     results: List[Dict[str, str]] = []
     seen = set()
-    for m in _KANOON_RESULT_RE.finditer(html):
+    for m in _KANOON_RESULT_RE.finditer(html or ""):
         doc_id = m.group("id") or ""
         title = re.sub(r"<.*?>", " ", m.group("title") or "")
         title = unescape(re.sub(r"\s+", " ", title)).strip()
@@ -127,6 +165,72 @@ async def scrape_indiankanoon(query: str, *, limit: int = 8) -> List[Dict[str, s
         if len(results) >= limit:
             break
     return results
+
+
+async def _kanoon_search_raw(query: str) -> Tuple[str, int, Optional[BaseException]]:
+    """One GET of the Indian Kanoon search page: ``(html, http_status, error)``."""
+    search_url = f"https://indiankanoon.org/search/?formInput={quote_plus(query)}"
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            res = await client.get(search_url, headers={"User-Agent": "Mozilla/5.0"})
+            if res.status_code >= 400:
+                return "", int(res.status_code), None
+            return res.text or "", int(res.status_code), None
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        return "", 0, e
+
+
+async def search_indiankanoon_with_status(
+    query: str, *, limit: int = 8
+) -> Tuple[List[Dict[str, str]], bool, int]:
+    """Like :func:`search_indiankanoon_checked`, plus the HTTP status (0 when
+    no response arrived). Logs at most a DEBUG status code; never the query
+    or a URL (SIM-238)."""
+    if not query.strip():
+        return [], False, 0
+    html, status, error = await _kanoon_search_raw(query)
+    if error is not None or status >= 400:
+        logger.debug("Case-law search (checked) failed status={} error={}", status,
+                     type(error).__name__ if error is not None else "none")
+        return [], False, status
+    return _parse_kanoon_results(html, limit), True, status
+
+
+async def search_indiankanoon_checked(
+    query: str, *, limit: int = 8
+) -> Tuple[List[Dict[str, str]], bool]:
+    """Search Indian Kanoon: ``(rows, answered)`` (SIM-238).
+
+    ``answered`` is False on a network error or an HTTP error status, so an
+    outage is never mistaken for "no such judgment". A page that answered
+    with no parsable row is ``([], True)``.
+    """
+    rows, ok, _status = await search_indiankanoon_with_status(query, limit=limit)
+    return rows, ok
+
+
+async def scrape_indiankanoon(query: str, *, limit: int = 8) -> List[Dict[str, str]]:
+    """Search Indian Kanoon directly and return lightweight result rows.
+
+    Returns ``[{"title", "url", "snippet"}]`` (snippet empty — the listing page
+    does not expose reliable snippets). Returns ``[]`` on any HTTP/parse error so
+    callers can fall back to other sources.
+    """
+    if not query.strip():
+        return []
+    logger.debug("Case-law search: Indian Kanoon query ({} chars)", len(query))
+    html, status, error = await _kanoon_search_raw(query)
+    if error is not None:
+        logger.warning("Case-law search: Indian Kanoon failed: {}", error)
+        return []
+    if status >= 400:
+        logger.warning(
+            "Case-law search: Indian Kanoon status {}", status
+        )
+        return []
+    return _parse_kanoon_results(html, limit)
 
 
 async def _grounded_case_law_sources(query: str) -> Tuple[str, List[Dict[str, str]]]:

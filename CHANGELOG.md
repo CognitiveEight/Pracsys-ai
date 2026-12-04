@@ -7,6 +7,556 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **SIM-245: revise a draft that has pending tracked changes or comments.**
+  A drafting revision whose latest version (`latestVersion`) still has
+  pending tracked changes or lawyer comments is no longer refused with
+  `draftRefusal.code: "open_changes"`. Instead (product owner, 2026-12-03):
+  every pending tracked change is accepted first, in the main text,
+  headers, footers, footnotes and endnotes (`w:ins`/`w:moveTo` kept,
+  `w:del`/`w:moveFrom` removed, formatting-change records dropped;
+  new `app/processing/docx_accept_changes.py`); the AI revises the accepted
+  text and writes its revision as new `SimplerToday AI` tracked changes
+  (SIM-220) or a clean file as before; every non-AI comment, replies
+  included, is kept in the delivered file with its author, date, initials,
+  text and threading (new `app/processing/docx_lawyer_comments.py`: kept in
+  place when its text is still visible, else re-anchored on that text,
+  else on the first non-empty body paragraph); SIM-234 still strips the
+  AI's own comments first and adds the new review's comments after. The
+  reply (`ai_response.content`) ends with "N pending changes were accepted
+  before revising." (counts only). `latestVersion.openChanges` no longer
+  refuses before download. Unchanged: an unreadable base (and a base whose
+  changes cannot be accepted, reason `accept_failed`) refuses as
+  `base_unreadable`; the backend's `DRAFT_EDITOR_OPEN` / `DRAFT_FILE_SAVING`
+  refusals. **Socket payloads: no field added or removed;** `open_changes`
+  is no longer produced while the setting is on, and `content` gains the
+  count sentence. New setting `DRAFT_REVISE_WITH_PENDING_CHANGES_ENABLED`
+  (**default true**; false restores the SIM-219 refusal exactly). New log
+  lines (counts only): `draft_lawyer_comments outcome= comments= kept=
+  reanchored= fallback= with_thread= added= replies=`, and `accepted=` /
+  `kept_comments=` on `draft_revise_from_base`. **Deploy order: the backend
+  guard change (no `DRAFT_HAS_OPEN_CHANGES`) first, then this.** Specs:
+  `specs/*/SIM-245-revise-with-pending-changes.md`. Needs `make e2e` before
+  deploy (drafting handler path).
+
+### Added
+
+- **SIM-238: every judgment and section cited in a draft, checked.** Behind
+  the new flag `DRAFT_CITATION_CHECK_ENABLED` (**default false**), the SIM-230
+  review of every English draft or revision now also checks its citations
+  (`app/langgraph/draft_citation_check.py`). Judgment citations (SCC with or
+  without a series, SCC OnLine, AIR, SCR, `YYYY INSC N`, High Court neutral
+  citations `YYYY:CODE:N`) and section references with their act are
+  extracted by deterministic patterns. Sections are checked against the
+  statutory register and section index: not in the act or omitted (high),
+  repealed act (medium), IPC/CrPC/Evidence Act superseded with the mapped
+  BNS/BNSS/BSA section (medium). Judgments are searched on Indian Kanoon by
+  the quoted citation string (**never the case name**), up to two pages
+  fetched and compared field by field across the reporter's known
+  renderings, then the case name against the title; Vertex AI Search is the
+  fallback. `not_found` (high) only when every source answered;
+  `name_mismatch` (medium); a source failure, rate limit, timeout or the cap
+  of 15 judgments is `could_not_check` (one grouped low item, no
+  `applyInstruction`). At most 8 per-citation items plus one folded item;
+  instructions ask the lawyer, never propose a citation. Runs concurrently
+  with the AI review, bounded by `DRAFT_CITATION_CHECK_TIMEOUT_SECONDS`
+  (20 s). Indian Kanoon requests are rate limited process-wide
+  (`DRAFT_CITATION_KANOON_MIN_INTERVAL_SECONDS` 1 s,
+  `DRAFT_CITATION_KANOON_MAX_CONCURRENCY` 2) with a 60 s pause after a
+  429/503; lookups are cached per citation in memory (found 7 days, not
+  found 1 day; never `could_not_check`). Vertex queries are billed as
+  `searchQueries` in the turn's metadata. Optional, **default false**:
+  `DRAFT_CITATION_MODEL_EXTRACT_ENABLED`, one metered model call
+  (`task="draft_citation_extract"`) that can only point at verbatim draft
+  text. New status-returning `search_indiankanoon_checked` /
+  `fetch_judgment_text_checked` (`app/search/case_law_finder.py`) and
+  Vertex `search_indiankanoon_checked`; the old functions are unchanged
+  wrappers. `citation_in_text` moved there from the Case Laws handler
+  (alias kept, behaviour unchanged). SIM-234 anchor rule: an item that
+  carries an internal anchor keeps it whatever its source, so each citation
+  comment sits on the citation's own text.
+  **Socket payload change (semantics only, no shape change):** the existing
+  `draftReview` category `citation` now also carries high and medium items
+  and a low item without `applyInstruction`; before, it was only the low
+  correspondence item. The backend's `draft-review.util.ts` must not filter
+  severities per category before the flag goes on.
+
+- **SIM-239: the source of every date and amount in a draft.** Behind the
+  new flag `DRAFT_SOURCES_ENABLED` (**default false**), each English draft or
+  revision delivered by the Drafting Assistant has its dates (full day, month
+  and year, Indian forms, day-first) and rupee amounts (`Rs.`/`₹`/`INR`/
+  `Rupees`, lakh/crore, Indian or Western grouping) matched in code against
+  the case's stored evidence passages (`app/rag/draft_sources.py`; no model,
+  embedding or search call). Each occurrence is `found` (document, annexure,
+  page, or spreadsheet sheet/row, or audio timestamp, and a verbatim quote;
+  a paper-book index / list of dates / synopsis page only as a last resort),
+  `provided` (the lawyer gave the value in the drafting chat) or
+  `not_found`. Not facts: placeholders and blanks, `<check total>` markers
+  and table total rows, the prayer, verification and signature sections,
+  `Date:`/`Place:` lines, case-law citation sentences, advocate tokens, the
+  draft's own date, bare years, section numbers, amounts in words, anything
+  in a non-English draft. Runs alongside the export and the SIM-230 review,
+  in a worker thread, bounded by `DRAFT_SOURCES_TIMEOUT_SECONDS` (8 s); a
+  timeout or error ships the draft and review without sources. At most 200
+  facts per draft. With SIM-234's comments on and
+  `DRAFT_SOURCES_DOCX_COMMENTS_ENABLED` (**default false**), each fact also
+  gets a Word comment (its source, or "Not found in the case documents"),
+  after the suggestion and placeholder comments, within the 500 limit.
+  **Socket payload changes:** new optional `ai_response.draftSources`
+  (`[DraftFactSource]`, additive: `{id, kind, text, start, end, value,
+  status, source?}`, `source` in the `Citation` shape), re-sent with the
+  same `draftDocument.version` like `draftReview`; and a **new
+  `draftReview.suggestions[].category` value `unsourced_fact`** (one
+  count-only, medium free-check item, "N dates and amounts not found in the
+  case documents"; values never in the text). The category widens a closed
+  enum: the backend's `draft-review.util.ts` must accept it before the flag
+  goes on. **Purge fix:** the workspace purge now clears the module-level
+  panel-attribution cache (`app.rag.attribution.forget_workspace`, same
+  name and signature as SIM-244), which holds the case's evidence text.
+  Frontend: mark each fact in the draft view and open its source.
+
+- **SIM-234: draft review suggestions as comments in the editor.** Behind
+  the new flag `DRAFT_REVIEW_DOCX_COMMENTS_ENABLED` (**default false**), every
+  draft delivered with a SIM-230 review carries that review in its Word file
+  as comments by `SimplerToday AI`: one per suggestion (`HIGH: <title>`, then
+  the detail; never the `applyInstruction`) on the text it is about, and one
+  per unfilled placeholder occurrence. Anchors come from an optional internal
+  `anchor` quote the existing `draft_review` call may now return (validated
+  against the draft, never stored or emitted), the item's heading, or the
+  free check's own marker; otherwise the first body paragraph. A safety limit
+  of 500 comments per file logs one count-only warning. The export now waits
+  for the review just before its upload, so the file is uploaded once, after
+  the review (at most one upload time added to the turn; no new model call,
+  no new storage). Any failure ships the file without comments. Translations,
+  finalize re-exports and rebuilds get none.
+  **Socket payload change (additive):** `ai_response.draftReview.inDocument`
+  (`true` only when the delivered file carries the comments). **Meaning
+  changes:** the file behind `draftDocument.downloadUrl` now carries comments;
+  `draftRefusal.comments` counts non-AI comments only; the shared
+  **"open changes" contract** exempts a `w:comment` whose author is exactly
+  `SimplerToday AI` (the same name SIM-220 tracked changes use, now one
+  constant, `AI_AUTHOR`), while every other comment, a lawyer's reply in an
+  AI thread included, and every tracked change, the AI's own included, still
+  blocks a revision. The AI strips its own comments from the lawyer's file
+  before writing a tracked revision into it (lawyer replies kept and
+  re-anchored; tracked changes never touched). The same algorithm is the
+  reference for the backend's clean download: new contract section
+  "Removing AI review comments" and fictional fixtures in
+  `tests/fixtures/ai_review_comments/`. **Deploy order:** the backend must
+  first, in each environment, exempt AI comments in `scanOpenChanges`,
+  reserve the display name `SimplerToday AI`, offer the clean download and
+  pass `draftReview.inDocument` through `draft-review.util.ts`; only then set
+  the flag, or every revision of an AI draft is refused as open changes. The
+  frontend needs the one-line "N review suggestions are in the document —
+  Open Editor" note and the clean-download action. `make e2e` and the manual
+  ONLYOFFICE checks (AC-37 to AC-43) are required before the flag goes on.
+
+- **SIM-230: the Drafting Assistant reviews every draft and says what is
+  still needed.** After each delivered draft or revision the lawyer gets a
+  readiness score (0-100) and a short, prioritised list of suggestions: free
+  checks (unfilled placeholders, required template fields with no value,
+  missing template sections, decorative citations in correspondence, wrong
+  table totals, and standard parts such as prayer, verification, signature
+  and date/place for drafts without a template outline) plus one AI review
+  (missing legal requisites, facts in the case brief the draft does not use,
+  annexure gaps, inconsistencies, formatting), at most 8 AI items, each
+  checked in code and any case fact grounded in the case brief. Each
+  suggestion carries an `applyInstruction`; sending it back as the next chat
+  message makes the next version through the normal revision path. The AI
+  review runs alongside the Word export and is bounded by a timeout; a
+  timeout, model error, block or unparseable reply falls back to the free
+  checks (`status: partial`) and never delays or fails the draft beyond it.
+  Translations and finalize re-exports get no review. One billed model call
+  per draft (route key `draft_review`), reported in the same `ai_response`
+  `metadata`. One `draft_review` log line per draft (counts only).
+  **Socket payload change (additive):** `ai_response` gains optional
+  `draftReview` `{version, status, score, suggestions[]}` on
+  DRAFTING_ASSISTANT replies that carry `draftDocument`; a `view`
+  collaborator gets it without `applyInstruction`. No inbound change, no new
+  event; consumers that ignore unknown fields are unaffected. Backend and
+  frontend need a linked ticket to store and render it. New optional env:
+  `DRAFT_REVIEW_ENABLED` (true), `DRAFT_REVIEW_AI_ENABLED` (true),
+  `DRAFT_REVIEW_TIMEOUT_SECONDS` (45). `make e2e` and a manual drafting check
+  against a connected backend are required before release.
+### Added
+
+- **SIM-229: compare two saved draft versions side by side.** **Socket
+  payload change: two NEW events**, `draft_compare_request` (backend → AI)
+  and `draft_compare_response` (AI → backend); no existing payload changes.
+  Each side is a stored version by signed link (`version`, `url`, `sha256`)
+  or inline Markdown / editor HTML. The answer aligns the versions block by
+  block with word-level highlight spans (`blocks`), counts (`stats`), and an
+  optional AI summary of the legally material changes (`summary`,
+  `summaryStatus`): one metered model call over the changed blocks only
+  (route key `draft_compare_summary`), validated so it cannot add a figure or
+  a name. The diff is deterministic and never depends on the summary. Always
+  answered, including errors (`invalid_request`, `base_unreadable`,
+  `digest_mismatch`, `too_large`, `timeout`, `compare_failed`, with
+  `errorSide`); idempotent on `requestId` (10-minute replay); a deleted case
+  is refused without revoking its purge; Stop does not cancel it. The
+  SIM-220 Markdown diff helpers move to `app/processing/_md_diff.py` with no
+  behaviour change. New optional env: `DRAFT_COMPARE_TIMEOUT_SECONDS` (120),
+  `DRAFT_COMPARE_MAX_CHARS` (500000), `DRAFT_COMPARE_MAX_RESPONSE_BYTES`
+  (900000), `DRAFT_COMPARE_SUMMARY_ENABLED` (true),
+  `DRAFT_COMPARE_SUMMARY_MAX_CHARS` (60000),
+  `DRAFT_COMPARE_SUMMARY_TIMEOUT_SECONDS` (60). Needs backend and frontend
+  sign-off on the contract before release.
+
+### Fixed
+
+- **SIM-244: deleting a workspace erases its cached citation evidence.** The
+  panel-citation attributor (`app/rag/attribution.py`) kept each case's
+  evidence passages in a module-level cache for up to 120 s, and an expired
+  entry was only dropped when read again. The purge's memory sweep reaches only
+  the event handler's own state, so after `workspace_deleted` the case's
+  evidence text could stay in memory indefinitely. The purge now clears it by
+  name (`forget_workspace`), and an attributor built while the case was being
+  purged, or while its evidence changed, is no longer cached. The purge also
+  clears the legacy per-workspace conversation memory
+  (`app/vectorstore/memory.py`), which held chat text and was likewise out of
+  the sweep's reach. No socket payload change.
+
+- **SIM-229: a template's "Page X of Y" footer counts the pages again.** A
+  template whose page-number fields had been flattened to plain text (copied,
+  unlinked, or saved through another editor) showed the same "Page 3 of 16" on
+  every page of the draft, and a chosen format added a second number under it.
+  Header/footer paragraphs that are only page wording ("Page 3 of 16",
+  "Page 3", or a bare "3 of 16" inside Word's page-number gallery) are re-linked
+  to live PAGE / NUMPAGES fields, keeping their wording and formatting. A
+  template draft keeps its own page numbering when the format wants the number
+  in the same place (`page_number=template`), so only one shows; `none` still
+  removes it, and a format placing it elsewhere still moves it. Template drafts
+  with no format chosen get the repair too. The `draft_format applied` log line
+  adds `page_numbers_repaired`. No socket payload change.
+
+- **SIM-228: drafts from a legacy Word 97-2003 `.doc` template follow the
+  template's own layout.** Template ingest stored a Word skeleton only for
+  `.docx`, PDFs and images, so a `.doc` drafted with generic styling, and its
+  text came from `antiword` or a raw scrape with no line breaks. A `.doc` is
+  now converted to `.docx` with LibreOffice (headless, own profile per call,
+  `TEMPLATE_DOC_CONVERT_TIMEOUT_SECONDS`, one at a time) before extraction, so
+  it gets structured text and a stored skeleton like a `.docx`. A `.doc`
+  cached before this is re-ingested once (and re-profiled) on its next sync;
+  the lazy backfill converts too. Without LibreOffice, or on a failed
+  conversion, nothing changes from before. **Deploy notes:** the image adds
+  `libreoffice-writer-nogui` (~300 MB); a host without Docker needs it
+  installed. New optional env: `TEMPLATE_DOC_CONVERT_ENABLED` (true),
+  `TEMPLATE_DOC_CONVERT_TIMEOUT_SECONDS` (120). The stored template payload
+  gains `doc_conversion`. No socket payload change.
+- **SIM-226: drafts made from an uploaded template keep the template's page
+  layout when a letterhead or court format is applied.** The format's margins
+  used to replace the template's while the template's paragraph indents
+  stayed, so templates converted from PDF came out squeezed, with titles one
+  letter per line in the editor. Template drafts now keep their page size,
+  margins, fonts, spacing and alignment; the format adds its letterhead,
+  court block, watermark and page number. Drafts without a template are
+  unchanged. The `draft_format applied` log line adds `body_layout` and
+  `body_skipped`. No socket payload change.
+
+- **SIM-TBD: choosing an option after "this template is incompatible" no
+  longer restarts the drafting session.** A lawyer who picked (a) "draft from
+  a fresh structure" and then answered the scoping questions got the same
+  (a)/(b)/(c) question back on every reply. The frontend re-sends the
+  thread's `templateId` with every message; once (a) cleared the session's
+  template, that re-sent id looked like a new template pick and re-ran the
+  kickoff.
+  - The session now remembers the template the lawyer set aside
+    (`set_aside_template_id`, on proceed-from-scratch, change-template and
+    cancel), and a re-sent copy of it no longer re-kicks. A different
+    template still starts a new session.
+  - No socket payload or schema change. Offline coverage:
+    `tests/test_drafting_incompatible_template_loop.py`.
+
+- **SIM-TBD: the drafting assistant no longer re-asks the same questions
+  forever.** A lawyer who answered the scoping questions with "to be
+  confirmed" / "pending" got the identical list back on every reply and never
+  received the draft: the answer mapper dropped deferred answers, and only a
+  bare "ok" / "proceed" broke the loop.
+  - A deferred answer is now recorded as a `<Title>` placeholder for that
+    question, and the draft renders with the gap clearly marked.
+  - A reply that captures nothing new renders with placeholders when it says
+    the values are not available yet, or when the same list has already been
+    re-asked once. A clarifying question (ending in `?`) still gets the list.
+  - The question list ends with a line telling the lawyer they can say "to be
+    confirmed" or reply **proceed** to draft now.
+  - The answer mapper now checks `is_generation_error()`, re-raises
+    `CancelledError` and logs failures at WARNING (was DEBUG).
+  - No socket payload change. Offline coverage:
+    `tests/test_drafting_question_loop.py`.
+
+- **SIM-216 / SIM-219: the drafting Word-file events now match the backend's
+  merged contract.** Both were built against our own proposal, so neither
+  worked against the backend (backend #39 and the SIM-219 brief).
+  **Socket payload change (needs-human-review).**
+  - SIM-216: the events are `draft_file_build_request` /
+    `draft_file_build_response` (were `draft_docx_build_*`, which the backend
+    never sends). The request no longer requires `version` or `title`, which
+    the backend does not send, so every request would have been refused as
+    `invalid_request`. It reads `purpose` and `formatLayout`: the chosen
+    format is applied to the rebuilt file exactly as in the drafting chat, and
+    a missing letterhead image never fails the build. Without a title the
+    standard layout comes from the draft's first heading. The reply is
+    `{requestId, workspaceId, draftId, status: "ok" | "error", downloadUrl?,
+    errorCode?}`, plus the additive `placeholderCount` and `metadata`
+    (`reason`, `docxStatus`, `version` and `userId` are gone).
+  - SIM-219: `user_message_request.latestVersion {version, url, expiresAt,
+    openChanges, sha256}` is read (the turn ignored it, and revised the AI's
+    own older copy). With `latestVersion` the base is required: no link or a
+    failing link refuses with `base_unreadable` and never falls back to the
+    AI's copy, `openChanges` refuses with `open_changes` before any download,
+    and a file whose SHA-256 differs from `sha256` is refused as
+    `base_unreadable`. `baseDocumentUrl` / `baseVersion` are still read
+    when `latestVersion` is absent.
+  - Coverage: `tests/offline/verify_docx_build.py` (groups 14–15 new),
+    `tests/test_draft_revise_from_base.py`.
+
+- **SIM-211: draft Word files are filed per workspace, expire quickly and are
+  erased with the workspace.** Generated drafts were stored under
+  `draft/<userId>/<uuid>-<title>.docx` with a link valid until 2050, and the
+  workspace purge never deleted them.
+  - New drafts go to `drafts/<workspaceId>/<uuid>.docx` (no title in the
+    name), through `app/storage/draft_files.py`, the only allowed upload path.
+  - The link expires after `DRAFT_DOCX_LINK_TTL_SECONDS` (default 900, the
+    backend's 15-minute signed-link expiry).
+    `generate_signed_url` no longer has a 2050 default.
+  - The workspace purge deletes the workspace's draft files; a storage error
+    retries and escalates like the rest of the purge.
+  - `scripts/cleanup_legacy_draft_files.py` removes the old `draft/` files:
+    dry run by default, `--execute` after sign-off, counts only.
+
+### Added
+
+- **SIM-216: the backend can ask for a Word file built from a stored draft.**
+  **Socket payload change (additive): new events `draft_file_build_request`
+  (backend → AI) and `draft_file_build_response` (AI → backend).** Used for
+  "Rebuild Word file" and the first Word file of an older draft.
+  - `format: "markdown"` goes through the SIM-202 normaliser. `format: "html"`
+    (the in-app editor) is first converted to the same Markdown, so tables,
+    headings and nested lists come out the same. Scripts, styles, frames and
+    unknown tags are dropped or unwrapped; no attribute is kept.
+    `<Label>` fill-ins survive.
+  - Same renderer as the drafting chat: the template's formatting when
+    `templateId` is given and held (may call the model; the cost block is
+    sent only then), else the SIM-208 standard layout from the title. The
+    file is uploaded under `drafts/<workspaceId>/` with a short-lived link.
+  - Always answered: `ok`, or `error` with an `errorCode` of `invalid_request`,
+    `empty_content`, `render_failed`, `upload_failed` or `timeout`.
+    Idempotent on `requestId`: a re-send in flight is swallowed, and an
+    answer is replayed for 10 minutes.
+  - Capped by the new `DRAFT_DOCX_BUILD_TIMEOUT_SECONDS` (default 120).
+  - A deleted case (pending or done purge) is refused as `invalid_request`
+    and its purge is not revoked; a build that finishes after the purge
+    started deletes its file again. Stop does not cancel a build.
+  - Contract: `docs/contracts/backend-ai-socket-events.md` now carries the
+    drafting Word-file sections, and says the backend copies
+    `draftDocument.downloadUrl` into its own encrypted storage instead of
+    serving it as-is.
+  - Coverage: `tests/test_draft_html.py`, `tests/offline/verify_docx_build.py`.
+- **SIM-220: a draft revision can come back as tracked changes in the
+  lawyer's own file** (behind `DRAFT_REVISIONS_AS_TRACKED_CHANGES`, default
+  off; off is exactly SIM-219).
+  - **Socket payload change (additive, optional).** `ai_response`
+    `draftDocument.trackedChanges: true` when `downloadUrl` is the lawyer's
+    file with the AI's edits as Word tracked changes (author "SimplerToday
+    AI"). Absent for a clean file.
+  - Deterministic (`app/processing/docx_track_changes.py`, no new model
+    call): blocks and then words are diffed, and only the differences are
+    written; formatting, letterhead, numbering, comments, headers, footers and
+    section properties are untouched. The base Markdown goes through the same
+    normaliser and totals check as the revision, so neither shows up as an AI
+    edit. The revision prompt gains a "copy untouched text verbatim"
+    instruction on this path only.
+  - Falls back to the SIM-219 clean file when the revision changes more than
+    `DRAFT_TRACKED_CHANGES_MAX_CHANGED_RATIO` (0.4) of the blocks (an intent
+    change, a full redraft, a translation; the reply says so), or for a
+    structure it cannot map (columns changed, fields, drawings, content
+    controls). One `draft_tracked_changes` count-only log line per revision.
+  - The AI's tracked changes count as open changes: the next revision is
+    refused until the lawyer accepts or rejects them, and the refusal message
+    now says the open changes may be the AI's own.
+  - Coverage: `tests/test_docx_track_changes.py`,
+    `tests/test_draft_tracked_revision.py`.
+
+- **SIM-219: a chat revision of a draft starts from the lawyer's latest
+  version, not the AI's own copy.** Editor changes are no longer erased by
+  the next revision.
+  - **Socket payload change (additive, optional; contract proposed, needs
+    backend sign-off).** `user_message_request` (DRAFTING_ASSISTANT) gains
+    `draftId`, `baseVersion`, `baseDocumentUrl`. `ai_response` gains
+    `draftDocument.draftId`, `draftDocument.baseVersion`, and `draftRefusal
+    {code: "open_changes" | "base_unreadable", trackedChanges, comments}`,
+    sent instead of `draftDocument`.
+  - The .docx at `baseDocumentUrl` is read once (30 s, 25 MB; settings
+    `DRAFT_BASE_DOWNLOAD_TIMEOUT_SECONDS`, `DRAFT_BASE_MAX_BYTES`) and never
+    stored. It is checked before any model call.
+  - Open tracked changes or comments (the contract's element list, in the
+    body, headers, footers, footnotes and endnotes; every comment counts):
+    refused with `open_changes` and the counts. A failed link or a file that
+    is not a .docx: refused with `base_unreadable`. A refusal makes no model
+    call, keeps `draftStatus: ready` and tells the lawyer what to do.
+  - Otherwise the file's body is read back into the drafting Markdown
+    (headings, GFM tables, lists, bold/italic) and revised as vN+1.
+  - Turns without `baseDocumentUrl` are unchanged.
+  - New: `app/processing/docx_review_state.py`, `docx_markdown.py`,
+    `draft_revision_base.py`. One `draft_revise_from_base outcome= tracked=
+    comments= chars=` line per turn; counts only.
+  - Coverage: `tests/test_docx_review_state.py`,
+    `tests/test_draft_revise_from_base.py`,
+    `tests/offline/verify_draft_revise_from_base.py`.
+- **SIM-217: a draft's Word file follows the lawyer's chosen court or
+  letterhead format.** The format the lawyer picks when starting a draft
+  already arrived on every drafting message as `formatLayout`; it was parsed
+  and ignored. **No new payload fields:** the AI now consumes the existing
+  `formatLayout` (and `draftOrigin.formatLayout` as a fallback, accepted as an
+  optional opaque field).
+  - Page: font, size, line spacing, A4/Legal/Letter, orientation, margins,
+    justified or left body, a diagonal DRAFT/CONFIDENTIAL/URGENT watermark,
+    and a page number at the chosen position. These override the template's
+    own settings and the SIM-208 standard layout.
+  - Letterhead: header and footer from the Left/Center/Right blocks (text,
+    a safe subset of HTML, or images), on every page or the first only. It
+    replaces any header/footer the file had.
+  - Court: court name, jurisdiction, document type, case number and custom
+    fields inserted at the top, not repeated when the draft already starts
+    with them.
+  - Letterhead images must be fresh short-lived https links to PNG/JPEG;
+    one that cannot be fetched is skipped, never failing the draft.
+  - Applied on every export (draft, revision, translation, final draft); a
+    turn without the field keeps the session's format. A formatter failure
+    uploads the unformatted file. No model call is added. Log line:
+    `draft_format applied type= page= watermark= page_number= …` (counts and
+    enum values only).
+
+- **SIM-208: drafts without a template use the standard layout of their
+  document type.**
+  - The type is inferred from the draft title: notice/letter, court filing,
+    affidavit, vakalatnama, agreement/deed.
+  - Each type sets its own margins (a wider left margin for court filings),
+    body size, line spacing and alignment.
+  - The title block is centred until the body starts: court name, case
+    number, "VERSUS" and the document title. Cause-title party lines and
+    letterheads stay left.
+  - The model's layout list gains rent/lease, will, SHA/addendum/MoU,
+    power of attorney, undertaking/indemnity and other deeds.
+  - These are conventional defaults, not any court's filing rules. Untitled
+    drafts are unchanged, and templates keep their own format.
+  - Coverage: `tests/test_draft_layouts.py`.
+
+- **SIM-209: table totals in drafts are re-added in code.**
+  - Every total, grand total or sub-total row in a draft's tables is checked
+    with exact decimals. This understands Indian and international grouping,
+    INR/Rs./₹/USD prefixes and percentages (with rounding tolerance).
+  - A wrong figure is flagged in place as a highlighted
+    `<check total: 1,000,000>`. `DRAFT_TOTALS_FIX=true` corrects it instead.
+  - Columns containing a placeholder or text are left alone.
+  - No model call; the log reports counts only.
+  - Coverage: `tests/test_draft_totals.py`.
+
+- **SIM-203 (SIM-204 to SIM-207): drafts follow any uploaded template's
+  format, whether .docx, text PDF, scanned PDF or photo.** All of it is off
+  by default. New package: `app/processing/template_fidelity/`.
+  - **Reading any template (SIM-205, SIM-206).** Every source is read into
+    one format model and rebuilt as a clean, editable .docx: real
+    paragraphs, numbering labels, tables (merged cells, header rows) and the
+    letterhead and logo in the header.
+    - **Text PDFs** are read from their spans: font, size, bold/italic,
+      position, underline strokes, ruled and borderless tables, and the
+      logo. This replaces pdf2docx's positioned text boxes. Ligatures are
+      expanded.
+    - **Scans and photos** are read from Vision OCR word positions, after
+      de-skewing both the words and the image. Bold, underline and the logo
+      are measured from the pixels; an optional Gemini vision pass adds
+      tables and the font family.
+    - **Layout** is measured from the document itself: line pitch,
+      justification, margins, running header/footer, "Page X of Y",
+      headings and title, page breaks, and signature blocks.
+  - **Writing into the template (SIM-204).** The model sees an ID for every
+    paragraph, row and cell, and returns one operation per line: `replace`,
+    `insert_after` with `like`, `add_row` or `delete`.
+    - Operations are applied inside the template, so every edit keeps that
+      paragraph's own formatting and new clauses and rows copy their
+      sibling's.
+    - Auto-numbering is never doubled, and the header and footer are never
+      touched.
+    - It falls back to the `llm_diff` chain.
+  - **Test corpus (SIM-207).** Six fictional document types (residential
+    and commercial rent, simple and complex will, simple and complex SHA)
+    in four deliberately different layouts, each as .docx, text PDF and
+    simulated scan, plus a format checklist. All 24 keep their format
+    through the PDF reader and the scan reader, including at 2° tilt.
+  - **Settings:**
+    - `TEMPLATE_FIDELITY_INGEST` (false);
+    - `TEMPLATE_FILL_V2` (false);
+    - `TEMPLATE_SCAN_VISION` (true). This is a paid Gemini call per scanned
+      page and only runs when ingest is on.
+  - **New paid calls,** both routed and metered:
+    - `template_fill`: one per export when `TEMPLATE_FILL_V2` is on;
+    - `template_scan_vision`: one per scanned page.
+  - No socket payload change.
+  - Coverage: `tests/test_template_fidelity.py`,
+    `tests/test_template_fill_route.py`.
+
+### Fixed
+
+- **SIM-211: draft Word files are filed per workspace, expire quickly and are
+  erased with the workspace.** Generated drafts were stored under
+  `draft/<userId>/<uuid>-<title>.docx` with a link valid until 2050, and the
+  workspace purge never deleted them.
+  - New drafts go to `drafts/<workspaceId>/<uuid>.docx` (no title in the
+    name), through `app/storage/draft_files.py`, the only allowed upload path.
+  - The link expires after `DRAFT_DOCX_LINK_TTL_SECONDS` (default 900, the
+    backend's 15-minute signed-link expiry).
+    `generate_signed_url` no longer has a 2050 default.
+  - The workspace purge deletes the workspace's draft files; a storage error
+    retries and escalates like the rest of the purge.
+  - `scripts/cleanup_legacy_draft_files.py` removes the old `draft/` files:
+    dry run by default, `--execute` after sign-off, counts only.
+  - The drafts bucket is shared with the backend, which owns `templates/`.
+    New AI template skeletons go to `ai-templates/`; skeletons saved earlier
+    stay readable through their stored gs:// URI.
+- **SIM-202: Drafting Assistant Word files no longer need manual repair.**
+  Draft tables reached the Word file as lines of `| … |` text. `####`
+  headings, `---` rules and escaped placeholders (`\<Bank Name\>`) were
+  printed literally, and `(a)` sub-clauses were flattened.
+  - New deterministic normaliser (`app/processing/draft_markdown.py`). It
+    joins table rows the model split with blank lines, adds a missing
+    separator row and pads ragged rows. It also unescapes placeholders,
+    lowers headings deeper than `###`, drops `---` rules and nests `(a)`
+    sub-clauses under their list item. It runs on render, revision,
+    translation and finalize, so older stored drafts are repaired on their
+    next export.
+  - Renderer (`app/processing/docx_generator.py`):
+    - GFM tables are now parsed. The commonmark preset had them off.
+    - Tables are real Word tables: a bold, shaded, repeating header row,
+      column alignment, widths that fit the page, and rows that do not split.
+    - Nested lists are supported. Ordered items carry their own number, so a
+      second list restarts at 1 instead of continuing in Word.
+    - Headings 1–6 are styled in black Times New Roman.
+    - Schedules, annexures and the execution page start on a new page.
+    - `<Label>` placeholders are highlighted in yellow.
+    - Signature and witness lines keep their line breaks.
+  - Template path: when the filled template lost tables or sections the
+    draft has, the full draft is rendered in the template's styles instead.
+  - The draft render prompt states a format contract: tables, heading depth,
+    placeholders, no rules.
+  - **Socket payload (additive):** `ai_response.draftDocument` gains
+    `docxStatus` (`ready` | `failed`) and `placeholderCount`. `content` is
+    the normalised Markdown. **Backend:** download and "Generate final
+    draft" should serve `downloadUrl` rather than building their own file
+    from `content`.
+  - Log: one `docx_export route= tables= placeholders= leftover_markup=`
+    line per export (counts only).
+  - Signature, witness and address blocks are left-aligned, single-spaced
+    and kept on one page. Word justifies every line that ends in a manual
+    break, so these blocks used to stretch across the page. A `_____`
+    signature line now stays inside its block.
+  - The draft body call has a stable route key, `draft_render`, so
+    `LLM_ROUTES` can send drafting alone to a stronger model (see
+    `docs/MODEL_PORTABILITY.md`). The default model is unchanged.
+  - Rollback: `DRAFT_MARKDOWN_NORMALIZE=false`.
+  - Coverage: `tests/test_draft_markdown.py`, `tests/test_docx_generator.py`.
+
 ## [6.1.0] - 2026-11-16
 
 Release notes: `RELEASE.md`.

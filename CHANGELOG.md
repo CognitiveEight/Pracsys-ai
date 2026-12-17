@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **SIM-237: a draft no longer carries an unpicked advocate's details.**
+  With no advocates on record and nobody picked from the chamber directory,
+  a model could copy a directory advocate's profile tokens into the
+  signature block, and they were restored, so the draft showed one
+  advocate's name with another directory advocate's chamber address, mobile
+  and email. In the draft (delivered Markdown, the stored draft and the Word
+  file's own placeholders) only the advocates used this turn (the list on
+  record or the pick, and the asker's own entry) are restored now; any
+  other profile token becomes a plain `<Advocate …>` placeholder. Text
+  outside the draft is unchanged.
+- **SIM-237: an unclear reply to "Which advocate(s) should appear on this
+  draft?" asks once more.** A reply that neither picks nor skips (for
+  example one answering only the other questions) used to close the
+  question as a skip. It now keeps the question open and asks it again
+  once (`ADVOCATE_REASK_NOTICE`, session flag `advocates_question_reasked`);
+  a second unclear reply, "skip", "proceed" or "leave it as placeholders"
+  closes it as before. No socket payload change.
+
 ### Changed
 
 - **SIM-245: revise a draft that has pending tracked changes or comments.**

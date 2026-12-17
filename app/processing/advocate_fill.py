@@ -44,6 +44,12 @@ ADVOCATE_SKIPPED_NOTICE = (
     "I have left the advocate details in this draft as placeholders. You can "
     "set the case's advocates on record in the case settings."
 )
+# Said once when a reply to the advocate question picked no one and did not
+# skip; the question block follows it.
+ADVOCATE_REASK_NOTICE = (
+    "I could not tell from your reply which advocate(s) should appear on this "
+    "draft, so I am asking once more."
+)
 ADVOCATE_VIEW_ONLY_NOTICE = (
     "The advocates you picked apply to this draft only; they are not saved to "
     "the case, because you have view access."
@@ -620,20 +626,45 @@ def unmask(text: str, ctx: Optional[AdvocateContext]) -> str:
     return unmask_count(text, ctx)[0]
 
 
-def unmask_count(text: str, ctx: Optional[AdvocateContext]) -> Tuple[str, int]:
-    """:func:`unmask` plus the number of tokens restored."""
+# The placeholder a draft gets for a token it may not carry (draft mode).
+_FIELD_PLACEHOLDERS = {
+    "name": "<Advocate Name>",
+    "enrolment": "<Advocate Enrolment No.>",
+    "bar_council": "<Advocate Bar Council>",
+    "designation": "<Advocate Designation>",
+    "mobile": "<Advocate Mobile>",
+    "email": "<Advocate Email>",
+    "chamber_address": "<Advocate Chamber Address>",
+}
+
+
+def unmask_count(
+    text: str, ctx: Optional[AdvocateContext], *, draft: bool = False
+) -> Tuple[str, int]:
+    """:func:`unmask` plus the number of tokens restored.
+
+    ``draft`` is for text that becomes the draft itself. There, only the
+    advocates the draft uses (the list used this turn and the asker's own
+    entry) are restored. A directory advocate nobody picked, or a token with
+    no value, becomes a plain ``<Advocate …>`` placeholder: a draft must never
+    carry an unpicked advocate's details, and never a raw token.
+    """
     if ctx is None or not text or "{{" not in text:
         return text, 0
     values = _token_values(ctx)
-    if not values:
+    if not values and not draft:
         return text, 0
     count = 0
 
     def _sub(m: "re.Match[str]") -> str:
         nonlocal count
         raw = m.group(0)
-        canonical = "{{{{{}.{}}}}}".format(m.group(1).lower(), m.group(4).lower())
+        owner = m.group(1).lower()
+        field_name = m.group(4).lower()
+        canonical = "{{{{{}.{}}}}}".format(owner, field_name)
         value = values.get(canonical)
+        if draft and (value is None or owner.startswith("dir")):
+            return _FIELD_PLACEHOLDERS.get(field_name, "<Advocate Details>")
         if value is None:
             return raw
         count += 1
@@ -641,6 +672,11 @@ def unmask_count(text: str, ctx: Optional[AdvocateContext]) -> Tuple[str, int]:
         return value.upper() if inner.isupper() else value
 
     return PROFILE_TOKEN_RE.sub(_sub, text), count
+
+
+def unmask_draft(text: str, ctx: Optional[AdvocateContext]) -> str:
+    """:func:`unmask_count` in draft mode, for stored draft text."""
+    return unmask_count(text, ctx, draft=True)[0]
 
 
 def has_token(text: str) -> bool:
@@ -682,7 +718,7 @@ def _value_for_label(
 
 
 def _fill_line(line: str, ctx: AdvocateContext, stats: FillStats) -> str:
-    line, restored = unmask_count(line, ctx)
+    line, restored = unmask_count(line, ctx, draft=True)
     stats.tokens_restored += restored
 
     own = _OWN_LINE_RE.match(line)
@@ -777,8 +813,9 @@ def docx_values(hits: Iterable[Any], ctx: Optional[AdvocateContext]) -> Dict[str
         if not raw or raw in out:
             continue
         if PROFILE_TOKEN_RE.fullmatch(raw):
-            restored, n = unmask_count(raw, ctx)
-            if n:
+            # Draft mode: an unpicked advocate's token becomes a placeholder.
+            restored, _n = unmask_count(raw, ctx, draft=True)
+            if restored != raw:
                 out[raw] = restored
             continue
         if kind not in ("angle", "bracket", "handlebar", "paren_label"):

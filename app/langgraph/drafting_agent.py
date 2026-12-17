@@ -206,6 +206,7 @@ _TURN_ADVOCATES: ContextVar[Optional[adv.TurnAdvocates]] = ContextVar(
 )
 ADVOCATE_SELECTION_KEY = "advocates_on_record_selection"
 ADVOCATE_ASKED_KEY = "advocates_question_asked"
+ADVOCATE_REASKED_KEY = "advocates_question_reasked"
 
 
 def _advocate_fill_enabled() -> bool:
@@ -231,12 +232,15 @@ def _mask_turn(text: Optional[str]) -> Optional[str]:
     return out
 
 
-def _unmask_turn(text: Optional[str]) -> Optional[str]:
-    """SIM-237: restore the turn's tokens in model output before it is kept."""
+def _unmask_turn(text: Optional[str], *, draft: bool = False) -> Optional[str]:
+    """SIM-237: restore the turn's tokens in model output before it is kept.
+
+    ``draft`` for the draft's own text: an unpicked directory advocate's token
+    becomes a placeholder there, never that advocate's details."""
     turn = _TURN_ADVOCATES.get()
     if turn is None or turn.ctx is None or not text or "{{" not in text:
         return text
-    out, count = adv.unmask_count(text, turn.ctx)
+    out, count = adv.unmask_count(text, turn.ctx, draft=draft)
     turn.stats.tokens_restored += count
     return out
 
@@ -5450,10 +5454,13 @@ class DraftingAgent:
         """Unmask what the turn stores, carry the two session keys, add the
         reply notice and write the one ``advocate_fill`` line (counts only)."""
         if turn is not None and turn.ctx is not None:
-            for key in ("last_assistant_message", "draft_title", "suggestion_title",
-                        "last_draft_markdown"):
+            for key in ("last_assistant_message", "draft_title", "suggestion_title"):
                 if isinstance(session_state.get(key), str):
                     session_state[key] = _unmask_turn(session_state[key])
+            if isinstance(session_state.get("last_draft_markdown"), str):
+                session_state["last_draft_markdown"] = _unmask_turn(
+                    session_state["last_draft_markdown"], draft=True
+                )
             gathered = session_state.get("gathered_facts")
             if isinstance(gathered, dict):
                 session_state["gathered_facts"] = {
@@ -5471,7 +5478,7 @@ class DraftingAgent:
             if isinstance(doc, dict):
                 for key in ("title", "content"):
                     if isinstance(doc.get(key), str):
-                        doc[key] = _unmask_turn(doc[key])
+                        doc[key] = _unmask_turn(doc[key], draft=key == "content")
         if turn is not None:
             if turn.selection:
                 session_state[ADVOCATE_SELECTION_KEY] = list(turn.selection)
@@ -5567,16 +5574,20 @@ class DraftingAgent:
         return block
 
     @staticmethod
-    def _apply_advocate_answer() -> "tuple[bool, bool]":
-        """SIM-237 answer turn: read the pick in code. ``(picked, consumed)``.
+    def _apply_advocate_answer(*, allow_reask: bool = False) -> "tuple[bool, bool, bool]":
+        """SIM-237 answer turn: read the pick in code.
+        ``(picked, consumed, reask)``.
 
         ``consumed`` is true when the reply was only a pick or a skip, so the
-        answer mapper (a model) is not called for it. A skip or an unclear
-        reply closes the question for the session; slots stay placeholders.
+        answer mapper (a model) is not called for it. A skip closes the
+        question for the session; slots stay placeholders. An unclear reply
+        (one that neither picks nor skips, e.g. answers to the other
+        questions only) asks once more when ``allow_reask``; otherwise it
+        closes the question like a skip.
         """
         turn = _TURN_ADVOCATES.get()
         if turn is None:
-            return False, False
+            return False, False, False
         text = turn.answer_text or ""
         directory = turn.raw.directory if turn.raw is not None else ()
         ids, status = adv.parse_advocate_answer(text, directory)
@@ -5592,10 +5603,13 @@ class DraftingAgent:
                 # A view collaborator's pick fills this turn's draft only.
                 turn.outcome = "view"
                 turn.notice = adv.ADVOCATE_VIEW_ONLY_NOTICE
-            return True, consumed
+            return True, consumed, False
+        if status != "skip" and allow_reask and directory:
+            turn.outcome = "reask"
+            return False, consumed, True
         turn.outcome = status if status in ("skip", "unclear") else "unclear"
         turn.notice = adv.ADVOCATE_SKIPPED_NOTICE
-        return False, consumed
+        return False, consumed, False
 
     async def _advocate_docx_pass(
         self, docx_bytes: Optional[bytes], *, route: str
@@ -6288,13 +6302,25 @@ class DraftingAgent:
         # the question is settled, and the render keeps the gap visible.
         # SIM-237: the "which advocates" answer is read in code first and the
         # question is taken out of the mapper's list (the mapper is a model;
-        # the message it gets is masked). Asked once: any reply closes it.
+        # the message it gets is masked). A skip closes it; a reply that picks
+        # no one is asked once more, then closes it too.
         advocate_answered = False
         advocate_consumed = False
+        advocate_reask = False
+        advocate_q: Optional[Dict[str, Any]] = None
         if any(adv.is_advocate_question(q) for q in open_qs):
+            advocate_q = next(q for q in open_qs if adv.is_advocate_question(q))
             open_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
-            advocate_answered, advocate_consumed = self._apply_advocate_answer()
+            allow_reask = not session_state.get(ADVOCATE_REASKED_KEY) and not (
+                self._is_render_now_reply(user_message)
+                or self._is_deferral_reply(user_message)
+            )
+            advocate_answered, advocate_consumed, advocate_reask = (
+                self._apply_advocate_answer(allow_reask=allow_reask)
+            )
             advocate_answered = advocate_answered or advocate_consumed
+            if advocate_reask:
+                session_state[ADVOCATE_REASKED_KEY] = True
 
         deferred_count = 0
         if open_qs and (user_message or "").strip() and not advocate_consumed:
@@ -6317,6 +6343,20 @@ class DraftingAgent:
         gathered_anything_new = gathered != gathered_before or advocate_answered
         session_state["gathered_facts"] = gathered
         session_state["open_questions"] = remaining
+
+        if advocate_reask and advocate_q is not None:
+            # SIM-237: the reply picked no advocate and did not skip: ask the
+            # one advocate question again (once), with whatever else is open.
+            # Rendering now would sign the draft with nobody's details.
+            session_state["open_questions"] = remaining + [advocate_q]
+            parts = []
+            if remaining:
+                parts.append(self._compose_questions_message(remaining, draft_title))
+            parts.append(adv.ADVOCATE_REASK_NOTICE)
+            message = self._append_advocate_question("\n\n".join(parts))
+            session_state["draft_status"] = "gathering_info"
+            session_state["last_assistant_message"] = message
+            return session_state
 
         if remaining:
             # Render-now shortcut: a turn that captured nothing new is the

@@ -24,6 +24,8 @@ from app.core.config import settings
 from app.langgraph.drafting_agent import drafting_agent
 from app.processing import advocate_fill as adv
 from app.prompts.drafting import (
+    ADVOCATE_ON_RECORD_INSTRUCTION,
+    ADVOCATE_ON_RECORD_KICKOFF_NOTE,
     ADVOCATE_SLOT_LABELS_INSTRUCTION,
     DRAFT_RENDER_INSTRUCTION,
     DRAFT_TRANSLATE_INSTRUCTION,
@@ -714,6 +716,83 @@ async def test_list_precedence(monkeypatch):
 # ---------------------------------------------------------------------------
 # AC-19 .. AC-26: the drafting turn
 # ---------------------------------------------------------------------------
+
+
+def test_loose_advocate_question_titles():
+    def slot(title):
+        return adv.question_slot({"id": "q_fx", "label": title + ": details?"})
+
+    for title in ("Additional Advocates on Record", "Chamber Address and Contact",
+                  "Appointed Counsel", "Advocate Acceptance Particulars"):
+        assert slot(title) == adv.SlotRef("onrecord", "block", 1), title
+    for title in ("Authorized Signatory Particulars", "Opposing Counsel Details",
+                  "Client Name", "Execution Date and Place", "Respondent's Advocate"):
+        assert slot(title) is None, title
+    # The strict table still wins where it matches.
+    assert slot("Advocate Mobile") == adv.SlotRef("onrecord", "mobile", 1)
+
+
+OTHER_COUNSEL = "Other Counsel Fictional"
+
+
+async def test_kickoff_with_list_never_asks_for_its_advocate(monkeypatch):
+    # The case has an advocate on record: the kickoff is told so, and the
+    # model's own advocate questions are dropped (covered by the list).
+    h = Harness(monkeypatch)
+    h.kickoff["openQuestions"] = [
+        {"id": "additional_advocates", "label": "Additional Advocates on Record: Any more?",
+         "classification": "Critical"},
+        {"id": "chamber_contact", "label": "Chamber Address and Contact: Where?",
+         "classification": "Important"},
+        {"id": "client_name", "label": "Client Name: Who is the client?",
+         "classification": "Critical"},
+    ]
+    turn = await _turn("Draft a vakalatnama", **_template_kickoff_fields(
+        advocatesOnRecord=[ENTRY_3], advocateDirectory=DIRECTORY))
+    assert _ids(turn) == ["client_name"]
+    kickoff = h.prompts_of("kickoff")
+    assert kickoff and all(ADVOCATE_ON_RECORD_KICKOFF_NOTE in p for p in kickoff)
+    assert not any(_leaks(p, LIST_VALUES) for p in kickoff)
+
+
+async def test_blank_kickoff_gets_on_record_note(monkeypatch):
+    h = Harness(monkeypatch, session={"draft_status": "ready"})
+    h.router = {"action": "kickoff_new_draft", "params": {"document_type": "Vakalatnama"},
+                "assistant_message": "", "reasoning": "new"}
+    await _turn("Draft a vakalatnama", advocatesOnRecord=[ENTRY_3])
+    kickoff = h.prompts_of("kickoff")
+    assert kickoff and all(ADVOCATE_ON_RECORD_KICKOFF_NOTE in p for p in kickoff)
+
+
+async def test_kickoff_directory_asks_on_loose_advocate_question(monkeypatch):
+    # No list: a model question the strict table misses ("Chamber Address
+    # and Contact") still brings the one "which advocates" question.
+    h = Harness(monkeypatch)
+    h.kickoff["openQuestions"] = [
+        {"id": "chamber_contact", "label": "Chamber Address and Contact: Where?",
+         "classification": "Important"},
+        {"id": "client_name", "label": "Client Name: Who is the client?",
+         "classification": "Critical"},
+    ]
+    turn = await _turn("Draft the notice from my template",
+                       **_template_kickoff_fields(advocateDirectory=DIRECTORY))
+    assert adv.ADVOCATE_QUESTION_ID in _ids(turn)
+    assert "chamber_contact" not in _ids(turn)
+    assert all(ADVOCATE_ON_RECORD_KICKOFF_NOTE not in p for p in h.prompts_of("kickoff"))
+
+
+async def test_render_with_list_uses_only_list_advocates(monkeypatch):
+    h = Harness(monkeypatch, session=_ready_session())
+    await _turn("Add the signature.", advocatesOnRecord=[ENTRY_3])
+    render = h.prompts_of("render")
+    assert render and ADVOCATE_ON_RECORD_INSTRUCTION in render[-1]
+    assert ADVOCATE_SLOT_LABELS_INSTRUCTION in render[-1]
+
+    # Directory only, nobody picked: slot labels, but no on-record claim.
+    h = Harness(monkeypatch, session=_ready_session())
+    await _turn("Add the signature.", advocateDirectory=DIRECTORY)
+    render = h.prompts_of("render")
+    assert render and ADVOCATE_ON_RECORD_INSTRUCTION not in render[-1]
 
 
 async def test_render_fills_advocates_only(monkeypatch):

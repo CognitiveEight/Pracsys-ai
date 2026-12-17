@@ -48,6 +48,7 @@ from app.prompts.drafting import (
     DRAFT_TRANSLATE_INSTRUCTION,
     DRAFTING_CHAT_INSTRUCTION,
     DRAFTING_ROUTER_INSTRUCTION,
+    ADVOCATE_ON_RECORD_KICKOFF_NOTE,
     PROFILE_TOKEN_INSTRUCTION,
     QUESTION_DEDUP_INSTRUCTION,
     SUGGESTED_DRAFTS_INSTRUCTION,
@@ -252,6 +253,15 @@ def _mask_values(values: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if _turn_advocate_ctx() is None:
         return values
     return {k: _mask_turn(v) if isinstance(v, str) else v for k, v in values.items()}
+
+
+def _with_on_record_note(prompt: str) -> str:
+    """SIM-237: add the kickoff's advocates-on-record note when this turn
+    has a list (the case's own, or a pick); identity otherwise."""
+    ctx = _turn_advocate_ctx()
+    if ctx is None or not ctx.on_record:
+        return prompt
+    return "{}\n\n{}".format(prompt, ADVOCATE_ON_RECORD_KICKOFF_NOTE)
 
 
 def _with_token_instruction(prompt: str) -> str:
@@ -6016,7 +6026,7 @@ class DraftingAgent:
                 prefilled_facts=prefilled_facts,
             )
             raw = await self._safe_llm_json(
-                prompt=prompt,
+                prompt=_with_on_record_note(prompt),
                 system_instruction=TEMPLATE_KICKOFF_INSTRUCTION,
                 temperature=0.35,
                 max_tokens=12000,
@@ -6212,7 +6222,7 @@ class DraftingAgent:
             draft_title_hint=suggestion_title,
         )
         raw = await self._safe_llm_json(
-            prompt=scoping_prompt,
+            prompt=_with_on_record_note(scoping_prompt),
             system_instruction=TEMPLATE_KICKOFF_INSTRUCTION,
             temperature=0.4,
             max_tokens=12000,
@@ -9552,6 +9562,7 @@ OUTPUT FORMAT:
                 or ""
             ),
             advocate_slot_labels=advocate_ctx is not None,
+            advocate_on_record=bool(advocate_ctx is not None and advocate_ctx.on_record),
         )
         prompt = _with_token_instruction(prompt)
         if revision_base is not None:

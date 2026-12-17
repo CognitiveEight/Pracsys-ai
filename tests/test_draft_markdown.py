@@ -152,3 +152,26 @@ def test_setting_off(monkeypatch):
 def test_empty_input():
     assert normalize_draft_markdown("") == ""
     assert normalize_draft_markdown(None) == ""
+
+
+def test_br_spacer_line_becomes_blank():
+    md = "IN WITNESS WHEREOF.\n\n<br>\n\nFICTIONAL CLIENT\n\n<br/>\n<BR>\n\nAdvocate"
+    out = normalize_draft_markdown(md)
+    assert "<br" not in out.lower()
+    assert out == "IN WITNESS WHEREOF.\n\nFICTIONAL CLIENT\n\nAdvocate"
+    assert normalize_draft_markdown(out) == out
+
+
+def test_inline_br_becomes_line_break():
+    out = normalize_draft_markdown("Mobile: 90000 00000<br>Email: someone@example.invalid")
+    assert out == "Mobile: 90000 00000  \nEmail: someone@example.invalid"
+    assert normalize_draft_markdown(out) == out
+
+
+def test_br_in_table_cell_kept():
+    md = "| To | Address |\n|---|---|\n| Fictional Ltd | Line 1<br>Line 2 |"
+    assert "Line 1<br>Line 2" in normalize_draft_markdown(md)
+
+
+def test_br_placeholder_not_counted():
+    assert count_placeholders(normalize_draft_markdown("A<br><Advocate Name>")) == 1

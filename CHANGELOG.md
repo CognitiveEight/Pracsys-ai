@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Drafts no longer show a literal `<br>`.** The render model writes a line of only `<br>` as a spacer before signature blocks; HTML is off in every renderer, so the chat showed it as text. `normalize_draft_markdown` now turns such a line into a blank line and an inline `<br>` outside a table into a line break. `<br>` in a table cell is kept (the Word exporter breaks the line there).
 - **SIM-237: the chamber-advocate question is simpler and the reply is read
   by a model.** A chamber of one advocate is now asked a yes/no question
   naming them (`ADVOCATE_YES_NO_TEMPLATE`); several get a shorter numbered

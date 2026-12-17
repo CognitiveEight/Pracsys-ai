@@ -25,6 +25,7 @@ from app.langgraph.drafting_agent import drafting_agent
 from app.processing import advocate_fill as adv
 from app.prompts.drafting import (
     ADVOCATE_ON_RECORD_INSTRUCTION,
+    ADVOCATE_DIRECTORY_KICKOFF_NOTE,
     ADVOCATE_ON_RECORD_KICKOFF_NOTE,
     ADVOCATE_SLOT_LABELS_INSTRUCTION,
     DRAFT_RENDER_INSTRUCTION,
@@ -410,6 +411,8 @@ class Harness:
         self.translate = lambda prompt: "# सूचना\n"
         self.review = json.dumps({"suggestions": []})
         self.mapper = "{}"
+        # The advocate-reply classifier; "" = a failed call (code reader).
+        self.advocate_reply = ""
         self.kickoff = {
             "message": "**Information Required to Complete the Draft:**\n1. Client",
             "draftTitle": "Legal Notice",
@@ -444,6 +447,9 @@ class Harness:
             if si == QUESTION_DEDUP_INSTRUCTION:
                 h.prompts.append(("dedup", prompt))
                 return json.dumps({"dropIds": []})
+            if si.startswith("You classify a lawyer's chat reply about which advocates"):
+                h.prompts.append(("advocate_reply", prompt))
+                return h.advocate_reply
             if si.startswith("You normalise a lawyer"):
                 h.prompts.append(("mapper", prompt))
                 return h.mapper
@@ -778,6 +784,7 @@ async def test_kickoff_directory_asks_on_loose_advocate_question(monkeypatch):
                        **_template_kickoff_fields(advocateDirectory=DIRECTORY))
     assert adv.ADVOCATE_QUESTION_ID in _ids(turn)
     assert "chamber_contact" not in _ids(turn)
+    assert all(ADVOCATE_DIRECTORY_KICKOFF_NOTE in p for p in h.prompts_of("kickoff"))
     assert all(ADVOCATE_ON_RECORD_KICKOFF_NOTE not in p for p in h.prompts_of("kickoff"))
 
 
@@ -788,9 +795,16 @@ async def test_render_with_list_uses_only_list_advocates(monkeypatch):
     assert render and ADVOCATE_ON_RECORD_INSTRUCTION in render[-1]
     assert ADVOCATE_SLOT_LABELS_INSTRUCTION in render[-1]
 
-    # Directory only, nobody picked: slot labels, but no on-record claim.
+    # Directory only, nobody picked: still never counsel from the papers;
+    # this side's advocate is a placeholder until one is picked.
     h = Harness(monkeypatch, session=_ready_session())
     await _turn("Add the signature.", advocateDirectory=DIRECTORY)
+    render = h.prompts_of("render")
+    assert render and ADVOCATE_ON_RECORD_INSTRUCTION in render[-1]
+
+    # No advocates at all: no instruction.
+    h = Harness(monkeypatch, session=_ready_session())
+    await _turn("Add the signature.", advocateDirectory=[])
     render = h.prompts_of("render")
     assert render and ADVOCATE_ON_RECORD_INSTRUCTION not in render[-1]
 
@@ -1176,3 +1190,132 @@ async def test_view_pick_not_kept(monkeypatch):
     turn = await _turn("2", advocateDirectory=DIRECTORY, mutationsAllowed=False)
     assert "advocates_on_record_selection" not in h.session
     assert adv.ADVOCATE_VIEW_ONLY_NOTICE in turn["content"]
+
+
+# ---------------------------------------------------------------------------
+# The advocate question: yes/no for a chamber of one; the reply read by a model
+# ---------------------------------------------------------------------------
+
+ONE = [DIRECTORY[0]]
+
+
+def _one_session(**extra):
+    return _gathering_session(open_questions=[
+        adv.advocate_question(adv.context_from_request({"advocateDirectory": ONE}).directory),
+        {"id": "client_name", "label": "Client Name: Who is the client?",
+         "classification": "Critical"},
+    ], **extra)
+
+
+def test_question_block_forms():
+    one = adv.context_from_request({"advocateDirectory": ONE}).directory
+    block = adv.advocate_question_block(one)
+    assert "Leela Directoria (Senior Advocate)" in block
+    assert '"yes" or "no"' in block and "1." not in block
+    many = adv.context_from_request({"advocateDirectory": DIRECTORY}).directory
+    block = adv.advocate_question_block(many)
+    assert block.startswith(adv.ADVOCATE_QUESTION_SENTENCE)
+    assert "1. Leela Directoria" in block and "3. Sunita Listwala" in block
+
+
+async def test_kickoff_one_advocate_asks_yes_no(monkeypatch):
+    Harness(monkeypatch)
+    turn = await _turn("Draft the notice from my template",
+                       **_template_kickoff_fields(advocateDirectory=ONE))
+    assert "Should Leela Directoria (Senior Advocate), from your chamber" in turn["content"]
+    assert adv.ADVOCATE_QUESTION_SENTENCE not in turn["content"]
+
+
+async def test_model_reads_yes_reply(monkeypatch):
+    # "Yes, please include ..." was read as unclear by the old word rules.
+    h = Harness(monkeypatch, session=_one_session())
+    h.advocate_reply = json.dumps({"decision": "pick", "picks": [1], "only_answer": False})
+    h.mapper = json.dumps({"client_name": "Fictional Traders"})
+    turn = await _turn("Yes, please include her. The client is Fictional Traders.",
+                       advocateDirectory=ONE)
+    assert turn["advocatesOnRecordSelected"] == ["dir_fx_1"]
+    prompt = h.prompts_of("advocate_reply")[0]
+    assert "{{dir1.name}}" in prompt and not _leaks(prompt, DIRECTORY_VALUES)
+    assert len(h.prompts_of("mapper")) == 1  # not only the answer: the mapper runs
+
+
+async def test_model_reads_bare_answer_skips_mapper(monkeypatch):
+    h = Harness(monkeypatch, session=_gathering_session())
+    h.advocate_reply = json.dumps({"decision": "pick", "picks": [3, 1], "only_answer": True})
+    turn = await _turn("the last one and then the first", advocateDirectory=DIRECTORY)
+    assert turn["advocatesOnRecordSelected"] == ["dir_fx_3", "dir_fx_1"]
+    assert h.prompts_of("mapper") == []
+
+
+async def test_model_reads_no_as_skip(monkeypatch):
+    h = Harness(monkeypatch, session=_one_session())
+    h.advocate_reply = json.dumps({"decision": "skip", "picks": [], "only_answer": True})
+    turn = await _turn("Not this time, thanks", advocateDirectory=ONE)
+    assert "advocatesOnRecordSelected" not in turn
+    assert adv.ADVOCATE_SKIPPED_NOTICE in turn["content"]
+
+
+@pytest.mark.parametrize("bad", [
+    json.dumps({"decision": "pick", "picks": [4], "only_answer": True}),  # not offered
+    json.dumps({"decision": "pick", "picks": ["x"], "only_answer": True}),
+    json.dumps({"decision": "maybe"}),
+    "not json",
+])
+async def test_model_answer_validated_else_code_reader(monkeypatch, bad):
+    # An invalid model answer is never used; the code reader decides.
+    h = Harness(monkeypatch, session=_gathering_session())
+    h.advocate_reply = bad
+    turn = await _turn("2", advocateDirectory=DIRECTORY)
+    assert turn["advocatesOnRecordSelected"] == ["dir_fx_2"]
+
+
+async def test_model_unclear_still_reasks(monkeypatch):
+    h = Harness(monkeypatch, session=_one_session())
+    h.advocate_reply = json.dumps({"decision": "unclear", "picks": [], "only_answer": False})
+    h.mapper = json.dumps({"client_name": "Fictional Traders"})
+    turn = await _turn("The client is Fictional Traders.", advocateDirectory=ONE)
+    assert adv.ADVOCATE_REASK_NOTICE in turn["content"]
+    assert "Should Leela Directoria" in turn["content"]
+
+
+async def test_revision_add_the_advocate_picks(monkeypatch):
+    # Skipped earlier; "add the advocate name" on the draft picks the
+    # chamber's advocate and fills the signature.
+    h = Harness(monkeypatch, session=_ready_session(advocates_question_asked=True))
+    h.router = {"action": "revise_draft",
+                "params": {"revision_instruction": "Add the advocate name."},
+                "assistant_message": "", "reasoning": "edit"}
+    h.advocate_reply = json.dumps({"decision": "pick", "picks": [1], "only_answer": True})
+    turn = await _turn("Can you add the advocate name", advocateDirectory=ONE)
+    assert turn["advocatesOnRecordSelected"] == ["dir_fx_1"]
+    assert h.session["advocates_on_record_selection"] == ["dir_fx_1"]
+    assert "Leela Directoria" in turn["draftDocument"]["content"]
+    for _kind, prompt in h.prompts:
+        assert not _leaks(prompt, DIRECTORY_VALUES)
+
+    # Any other revision leaves the advocate alone.
+    h = Harness(monkeypatch, session=_ready_session(advocates_question_asked=True))
+    h.advocate_reply = json.dumps({"decision": "none", "picks": [], "only_answer": False})
+    turn = await _turn("Add a demand paragraph", advocateDirectory=ONE)
+    assert "advocatesOnRecordSelected" not in turn
+    assert "Leela Directoria" not in turn["draftDocument"]["content"]
+
+
+async def test_revision_with_list_never_classifies(monkeypatch):
+    h = Harness(monkeypatch, session=_ready_session())
+    await _turn("Add the advocate name", advocatesOnRecord=[ENTRY_3])
+    assert h.prompts_of("advocate_reply") == []
+
+
+@pytest.mark.parametrize("reply,count,expected", [
+    ("yes", 1, (["dir_fx_1"], "ok")),
+    ("Yes, please include both advocates in the draft", 1, (["dir_fx_1"], "ok")),
+    ("yes", 3, ([], "unclear")),  # which one? the question is asked again
+    ("all", 3, (["dir_fx_1", "dir_fx_2", "dir_fx_3"], "ok")),
+    ("no", 1, ([], "skip")),
+    ("No, leave placeholders", 3, ([], "skip")),
+    ("No. 2", 3, (["dir_fx_2"], "ok")),
+])
+def test_code_reader_fallback(reply, count, expected):
+    directory = adv.context_from_request({"advocateDirectory": DIRECTORY[:count]}).directory
+    assert adv.parse_advocate_answer(reply, directory) == expected

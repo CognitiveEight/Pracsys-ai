@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SIM-237: the chamber-advocate question is simpler and the reply is read
+  by a model.** A chamber of one advocate is now asked a yes/no question
+  naming them (`ADVOCATE_YES_NO_TEMPLATE`); several get a shorter numbered
+  question. The reply was read by word rules only, so "Yes, please include
+  both advocates" was unclear and the draft was left with placeholders.
+  `_classify_advocate_reply` now has a model read it: it sees the reply
+  masked and the options as `{{dirN.name}}` tokens (never a name), and its
+  answer is validated in code (a fixed decision set, option numbers inside
+  the offered list); an invalid answer or a failed call falls back to the
+  code reader, which also understands yes / no / all. A revision such as
+  "add the advocate name" after a skipped pick now picks the chamber's
+  advocate (one extra model call on revisions, only on the directory route
+  with nobody picked). On the directory route the kickoff prompt carries
+  `ADVOCATE_DIRECTORY_KICKOFF_NOTE` (do not ask for advocate details or name
+  counsel from the documents as this side's), and the render prompt carries
+  `ADVOCATE_ON_RECORD_INSTRUCTION`, which now lets a revision instruction in
+  the same turn name an advocate.
 - **SIM-237: the drafting side's advocate comes from the case's advocates on
   record, not from the case documents.** With advocates on record (or a
   pick), a model took counsel named in the case documents (for example the

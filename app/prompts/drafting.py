@@ -2085,6 +2085,8 @@ ADVOCATE_ON_RECORD_INSTRUCTION = """ADVOCATES ON RECORD (this side's advocates a
     earlier answers name another advocate or law firm as this party's
     counsel: never write that name, enrolment number, firm, address, phone or
     email for this party's advocate.
+  - Only a revision instruction given in this turn that itself names an
+    advocate for this party overrides this; then write what it says.
   - The other side's advocates, as named in the documents, stay as written."""
 
 # SIM-237: the kickoff's version (questions and summary, no draft yet).
@@ -2095,6 +2097,18 @@ ADVOCATE_ON_RECORD_KICKOFF_NOTE = (
     "phone, email, or for additional advocates, and do not name any advocate "
     "or law firm from the case documents as this party's counsel in the "
     "message or the gathered facts."
+)
+
+# SIM-237: the kickoff's note when the case has no list but the chamber has
+# advocates: the lawyer is asked in code which of them to use.
+ADVOCATE_DIRECTORY_KICKOFF_NOTE = (
+    "ADVOCATES: the lawyer will be asked separately, after your message, which "
+    "advocate(s) from their chamber act for the party you draft for, and their "
+    "details are filled into the draft automatically. Do not ask for an "
+    "advocate's name, enrolment number, chamber or office address, phone, "
+    "email, or for additional or co-counsel, and do not name any advocate or "
+    "law firm from the case documents as this party's counsel in the message "
+    "or the gathered facts."
 )
 
 # SIM-237: added to a prompt only when the text in it carries a token.

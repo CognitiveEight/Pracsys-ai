@@ -34,10 +34,16 @@ MAX_DIRECTORY = 50
 
 ADVOCATE_QUESTION_TEXT = "Which advocate(s) should appear on this draft?"
 # Appended in code to the kickoff message; the kickoff model never sees names.
+# A chamber of several advocates gets this sentence and the numbered list.
 ADVOCATE_QUESTION_SENTENCE = (
-    "Which advocate(s) should appear on this draft? Reply with the numbers or "
-    "names from this list, in the order they should appear, or say \"skip\" "
-    "to leave the advocate details as placeholders:"
+    "Which of your chamber's advocates should appear on this draft? Reply with "
+    "the number(s), for example \"1\" or \"1 and 2\", \"all\", or \"no\" to "
+    "leave the advocate details as placeholders:"
+)
+# A chamber of one advocate gets a yes/no question naming them.
+ADVOCATE_YES_NO_TEMPLATE = (
+    "Should {who}, from your chamber, appear as the advocate on this draft? "
+    "Reply \"yes\" or \"no\"."
 )
 # Reply sentences (fixed; never carry a name).
 ADVOCATE_SKIPPED_NOTICE = (
@@ -929,19 +935,50 @@ def directory_lines(directory: Sequence[AdvocateEntry]) -> List[str]:
     return lines
 
 
+def advocate_question_block(directory: Sequence[AdvocateEntry]) -> str:
+    """The question as the lawyer reads it: yes/no for a chamber of one,
+    else the sentence and the numbered list."""
+    if len(directory) == 1:
+        entry = directory[0]
+        who = (
+            "{} ({})".format(entry.name, entry.designation)
+            if entry.designation else entry.name
+        )
+        return ADVOCATE_YES_NO_TEMPLATE.format(who=who)
+    return "\n".join([ADVOCATE_QUESTION_SENTENCE, ""] + directory_lines(directory))
+
+
 def advocate_question(directory: Sequence[AdvocateEntry]) -> Dict[str, str]:
     """The open question, built in code from the directory."""
     return {
         "id": ADVOCATE_QUESTION_ID,
-        "label": "\n".join([ADVOCATE_QUESTION_TEXT] + directory_lines(directory)),
+        "label": advocate_question_block(directory),
         "classification": "Critical",
     }
 
 
 _SKIP_RE = re.compile(
-    r"^(?:skip|none|no one|nobody|later|not now|leave it|leave them)"
-    r"(?: (?:it|for now|now|please|thanks|thank you))*$"
+    r"^(?:skip|none|no one|nobody|later|not now|leave it|leave them|no|nope|nah"
+    r"|no need|not needed|dont|do not)"
+    r"(?: (?:it|for now|now|please|thanks|thank you|leave it|skip it|placeholders"
+    r"|keep placeholders|leave placeholders))*$"
 )
+# A reply that opens with a yes. Read as "use them" only when the answer is
+# unambiguous: a chamber of one, or "all"/"both" for several.
+_YES_RE = re.compile(
+    r"^(?:yes|y|yeah|yep|yup|ya|haan|han|ha|ok|okay|sure|correct|right|please do"
+    r"|go ahead|of course|definitely|absolutely)(?![a-z0-9])"
+)
+_ALL_RE = re.compile(r"(?<![a-z0-9])(?:all|both|everyone|all of them)(?![a-z0-9])")
+# A reply that opens with a no (and is not "No. 1"): a skip.
+_NO_LEAD_RE = re.compile(r"^(?:no|nope|nah|skip)(?![a-z0-9])(?! \d)")
+# Bare yes/no replies, with polite filler only (the whole reply is the answer).
+_YES_NO_FILLER = frozenset({
+    "yes", "y", "yeah", "yep", "yup", "ya", "haan", "han", "ha", "ok", "okay",
+    "sure", "please", "thanks", "thank", "you", "do", "go", "ahead", "all",
+    "both", "include", "them", "him", "her", "it", "use", "add", "correct",
+    "right", "of", "course", "definitely", "absolutely",
+})
 _NUMBER_FILLER = frozenset({
     "and", "also", "option", "options", "no", "number", "numbers", "advocate",
     "advocates", "pick", "choose", "select", "use", "the", "only", "both", "then",
@@ -974,18 +1011,30 @@ def parse_advocate_answer(
 ) -> Tuple[List[str], str]:
     """Map a reply to directory ids, in code: ``(ids, status)``.
 
-    ``status`` is ``ok``, ``skip`` (skip / none / later / not now) or
+    ``status`` is ``ok``, ``skip`` (no / skip / none / later / not now) or
     ``unclear``. A reply made only of numbers ("1", "1 and 3", "1, 3")
-    indexes the offered list. Otherwise a directory name, or a surname that
-    only one entry has, found in the reply. The order is as written.
+    indexes the offered list. A reply opening with a yes picks the one
+    advocate of a chamber of one, or every advocate with "all"/"both";
+    "all" alone does too. Otherwise a directory name, or a surname that only
+    one entry has, found in the reply. The order is as written.
     """
     norm = _norm_words(text)
     if not norm or not directory:
         return [], "unclear"
-    if _SKIP_RE.match(norm):
+    if _SKIP_RE.match(norm) or _NO_LEAD_RE.match(norm):
         return [], "skip"
 
-    words = [w for w in norm.split() if w not in _NUMBER_FILLER]
+    words = [
+        w for w in norm.split() if w not in _NUMBER_FILLER and w not in _YES_NO_FILLER
+    ]
+    yes = bool(_YES_RE.match(norm))
+    wants_all = bool(_ALL_RE.search(norm)) and (
+        yes or all(w in _YES_NO_FILLER for w in norm.split())
+    )
+    if (yes and len(directory) == 1) or wants_all:
+        everyone = [e.advocate_id for e in directory[:MAX_ON_RECORD]]
+        return list(dict.fromkeys(everyone)), "ok"
+
     if words and all(w.isdigit() for w in words):
         ids: List[str] = []
         for w in words:
@@ -1033,13 +1082,18 @@ def parse_advocate_answer(
 
 
 def parse_consumes_message(text: str) -> bool:
-    """True when the reply is only a pick or a skip (no other answers in it)."""
+    """True when the reply is only a pick or a skip (no other answers in it):
+    numbers, a bare yes / no / all, or a skip."""
     norm = _norm_words(text)
     if not norm:
         return True
     if _SKIP_RE.match(norm):
         return True
-    words = [w for w in norm.split() if w not in _NUMBER_FILLER]
+    if all(w in _YES_NO_FILLER for w in norm.split()):
+        return True
+    words = [
+        w for w in norm.split() if w not in _NUMBER_FILLER and w not in _YES_NO_FILLER
+    ]
     return bool(words) and all(w.isdigit() for w in words)
 
 

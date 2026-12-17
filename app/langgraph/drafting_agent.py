@@ -34,6 +34,7 @@ import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -48,6 +49,7 @@ from app.prompts.drafting import (
     DRAFT_TRANSLATE_INSTRUCTION,
     DRAFTING_CHAT_INSTRUCTION,
     DRAFTING_ROUTER_INSTRUCTION,
+    ADVOCATE_DIRECTORY_KICKOFF_NOTE,
     ADVOCATE_ON_RECORD_KICKOFF_NOTE,
     PROFILE_TOKEN_INSTRUCTION,
     QUESTION_DEDUP_INSTRUCTION,
@@ -256,12 +258,17 @@ def _mask_values(values: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _with_on_record_note(prompt: str) -> str:
-    """SIM-237: add the kickoff's advocates-on-record note when this turn
-    has a list (the case's own, or a pick); identity otherwise."""
+    """SIM-237: add the kickoff's advocates note when this turn has a list
+    (the case's own, or a pick) or a chamber directory to ask from; identity
+    otherwise."""
     ctx = _turn_advocate_ctx()
-    if ctx is None or not ctx.on_record:
+    if ctx is None:
         return prompt
-    return "{}\n\n{}".format(prompt, ADVOCATE_ON_RECORD_KICKOFF_NOTE)
+    if ctx.on_record:
+        return "{}\n\n{}".format(prompt, ADVOCATE_ON_RECORD_KICKOFF_NOTE)
+    if ctx.directory:
+        return "{}\n\n{}".format(prompt, ADVOCATE_DIRECTORY_KICKOFF_NOTE)
+    return prompt
 
 
 def _with_token_instruction(prompt: str) -> str:
@@ -5039,6 +5046,10 @@ class DraftingAgent:
                         if prior_status not in self._ACTIVE_DRAFT_STATUSES:
                             session_state["draft_status"] = "chatting"
                     else:
+                        # SIM-237: "add the advocate" after a skipped pick.
+                        revision_instruction = await self._apply_revision_advocate_pick(
+                            user_message or "", revision_instruction
+                        )
                         session_state = await self._render_and_attach(
                             case_context=case_context,
                             session_state=session_state or {},
@@ -5572,19 +5583,165 @@ class DraftingAgent:
 
     @staticmethod
     def _append_advocate_question(message: str) -> str:
-        """The fixed question sentence and the numbered directory, in code."""
+        """The fixed question (yes/no for a chamber of one, else the numbered
+        directory), in code."""
         ctx = _turn_advocate_ctx()
         if ctx is None:
             return message
-        block = "\n".join(
-            [adv.ADVOCATE_QUESTION_SENTENCE, ""] + adv.directory_lines(ctx.directory)
-        )
+        block = adv.advocate_question_block(ctx.directory)
         if (message or "").strip():
             return "{}\n\n{}".format(message.rstrip(), block)
         return block
 
+    async def _classify_advocate_reply(
+        self, masked_reply: str, *, revision: bool = False
+    ) -> Optional[Tuple[List[str], str, bool]]:
+        """SIM-237: a model reads the lawyer's reply about the chamber's
+        advocates: ``(ids, status, only_answer)`` or None when the call fails.
+
+        The model sees the reply masked and the options as tokens with their
+        designation, never a name. Its answer is validated in code: a
+        decision from a fixed set and option numbers inside the offered list.
+        ``revision`` reads a revision instruction instead of an answer: only
+        a request to put chamber advocate(s) on the draft counts as a pick.
+        """
+        turn = _TURN_ADVOCATES.get()
+        directory = turn.raw.directory if turn is not None and turn.raw is not None else ()
+        if not directory or not (masked_reply or "").strip():
+            return None
+        options = "\n".join(
+            "{}. {{{{dir{}.name}}}}{}".format(
+                i, i, " ({})".format(e.designation) if e.designation else ""
+            )
+            for i, e in enumerate(directory, start=1)
+        )
+        if revision:
+            task = (
+                "The lawyer is revising a draft. Decide whether this instruction asks "
+                "to put one or more of the OPTIONS on the draft as the advocate(s) for "
+                "the lawyer's own client (for example \"add the advocate name\", "
+                "\"use my chamber's advocate\", \"add option 2\"). With a single "
+                "option, a request to add or use \"the advocate\" for the client is a "
+                "pick of option 1.\n"
+                '- "pick": it asks for that; "picks" lists the option numbers in order.\n'
+                '- "none": anything else, including an advocate that is not in the '
+                "OPTIONS or the other side's advocate."
+            )
+            question = "(no question; this is a revision instruction)"
+        else:
+            task = (
+                "The lawyer was asked which of these OPTIONS (advocates from their own "
+                "chamber) should appear on the draft as the advocate(s) for their "
+                "client.\n"
+                '- "pick": the reply agrees or chooses. With a single option, any yes '
+                "or agreement picks option 1; \"all\" / \"both\" / \"everyone\" picks "
+                'every option; "picks" lists the option numbers in the order given.\n'
+                '- "skip": the reply declines (no, skip, none, not now, leave as '
+                "placeholders) or wants only an advocate who is not in the OPTIONS.\n"
+                '- "unclear": the reply does not address this question at all (for '
+                "example it only answers other questions)."
+            )
+            question = adv.advocate_question_block(
+                [dc_replace(e, name="{{{{dir{}.name}}}}".format(i))
+                 for i, e in enumerate(directory, start=1)]
+            )
+        prompt = (
+            "Advocates' details appear as tokens like {{dir1.name}}.\n\n"
+            "QUESTION ASKED:\n" + question + "\n\nOPTIONS:\n" + options
+            + "\n\nLAWYER'S REPLY:\n\"\"\"\n" + masked_reply + "\n\"\"\"\n\n"
+            + task
+            + "\n\nAlso set \"only_answer\" to true when the reply contains nothing but "
+            "this decision (no answers to other questions, no other instructions).\n\n"
+            'OUTPUT (strict JSON): {"decision": "pick" | "skip" | "unclear" | "none", '
+            '"picks": [<option numbers>], "only_answer": true | false}'
+        )
+        from app.llm.errors import is_generation_error
+
+        try:
+            raw = await gemini_client.generate(
+                prompt,
+                system_instruction=(
+                    "You classify a lawyer's chat reply about which advocates to put "
+                    "on a legal draft. Output strict JSON only."
+                ),
+                temperature=0.0,
+                max_tokens=2000,
+                response_mime_type="application/json",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.opt(exception=e).warning("advocate reply classification call failed")
+            return None
+        if not raw or is_generation_error(raw):
+            logger.warning("advocate reply classification returned no usable result")
+            return None
+        parsed = _parse_json_object(raw)
+        if not isinstance(parsed, dict):
+            return None
+        decision = str(parsed.get("decision") or "").strip().lower()
+        only_answer = parsed.get("only_answer") is True
+        if decision in ("skip", "unclear", "none"):
+            status = "unclear" if decision == "none" else decision
+            return [], status, only_answer
+        if decision != "pick":
+            return None
+        picks = parsed.get("picks")
+        if not isinstance(picks, list) or not picks:
+            return None
+        ids: List[str] = []
+        for p in picks:
+            if isinstance(p, bool):
+                return None
+            try:
+                n = int(p)
+            except (TypeError, ValueError):
+                return None
+            if not 1 <= n <= len(directory):
+                return None  # out of the offered list: never guess
+            aid = directory[n - 1].advocate_id
+            if aid not in ids:
+                ids.append(aid)
+        return ids[: adv.MAX_ON_RECORD], "ok", only_answer
+
+    async def _apply_revision_advocate_pick(
+        self, user_message: str, instruction: Optional[str] = None
+    ) -> str:
+        """SIM-237: on a revision with a chamber directory and nobody picked,
+        a request to add the chamber's advocate picks them for the session.
+
+        ``user_message`` (masked) is what the model reads; ``instruction`` the
+        revision text to return (default: the message), re-masked against the
+        new list when a pick is made."""
+        text = user_message if instruction is None else instruction
+        turn = _TURN_ADVOCATES.get()
+        if (
+            turn is None or turn.raw is None or turn.raw.on_record
+            or not turn.raw.directory or turn.selection
+        ):
+            return text
+        result = await self._classify_advocate_reply(user_message, revision=True)
+        if result is None or result[1] != "ok" or not result[0]:
+            return text
+        ids = result[0]
+        plain = _unmask_turn(text) or ""  # tokens of the old list, restored
+        turn.selected_ids = list(ids)
+        turn.ctx = adv.resolve_on_record(turn.raw, ids)
+        turn.asked = True
+        if turn.mutations_allowed:
+            turn.selection = list(ids)
+            turn.outcome = "ok"
+        else:
+            turn.outcome = "view"
+            turn.notice = adv.ADVOCATE_VIEW_ONLY_NOTICE
+        return _mask_turn(plain) or text
+
     @staticmethod
-    def _apply_advocate_answer(*, allow_reask: bool = False) -> "tuple[bool, bool, bool]":
+    def _apply_advocate_answer(
+        *,
+        allow_reask: bool = False,
+        classified: Optional[Tuple[List[str], str, bool]] = None,
+    ) -> "tuple[bool, bool, bool]":
         """SIM-237 answer turn: read the pick in code.
         ``(picked, consumed, reask)``.
 
@@ -5600,8 +5757,18 @@ class DraftingAgent:
             return False, False, False
         text = turn.answer_text or ""
         directory = turn.raw.directory if turn.raw is not None else ()
-        ids, status = adv.parse_advocate_answer(text, directory)
-        consumed = adv.parse_consumes_message(text)
+        if classified is not None:
+            # The model's reading (validated). An "unclear" one still gets the
+            # code reader, which sees names a mask may leave out (short names).
+            ids, status, consumed = classified
+            if status == "unclear":
+                code_ids, code_status = adv.parse_advocate_answer(text, directory)
+                if code_status == "ok" and code_ids:
+                    ids, status = code_ids, code_status
+        else:
+            # The model call failed: the code reader alone.
+            ids, status = adv.parse_advocate_answer(text, directory)
+            consumed = adv.parse_consumes_message(text)
         turn.asked = True
         if status == "ok" and ids:
             turn.selected_ids = list(ids)
@@ -6325,8 +6492,9 @@ class DraftingAgent:
                 self._is_render_now_reply(user_message)
                 or self._is_deferral_reply(user_message)
             )
+            classified = await self._classify_advocate_reply(user_message)
             advocate_answered, advocate_consumed, advocate_reask = (
-                self._apply_advocate_answer(allow_reask=allow_reask)
+                self._apply_advocate_answer(allow_reask=allow_reask, classified=classified)
             )
             advocate_answered = advocate_answered or advocate_consumed
             if advocate_reask:
@@ -8014,6 +8182,8 @@ OUTPUT FORMAT:
         case_context: Dict[str, Any],
         session_state: Dict[str, Any],
     ) -> Dict[str, Any]:
+        # SIM-237: "add the advocate" on a draft whose advocate was skipped.
+        user_message = await self._apply_revision_advocate_pick(user_message)
         return await self._render_and_attach(
             case_context=case_context,
             session_state=session_state,
@@ -9562,7 +9732,12 @@ OUTPUT FORMAT:
                 or ""
             ),
             advocate_slot_labels=advocate_ctx is not None,
-            advocate_on_record=bool(advocate_ctx is not None and advocate_ctx.on_record),
+            # A chamber directory counts too: this side's advocate is the
+            # lawyer's pick or a placeholder, never counsel from the papers.
+            advocate_on_record=bool(
+                advocate_ctx is not None
+                and (advocate_ctx.on_record or advocate_ctx.directory)
+            ),
         )
         prompt = _with_token_instruction(prompt)
         if revision_base is not None:

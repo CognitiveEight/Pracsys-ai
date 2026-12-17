@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SIM-237: the drafting side's advocate comes from the case's advocates on
+  record, not from the case documents.** With advocates on record (or a
+  pick), a model took counsel named in the case documents (for example the
+  firm on a reply notice) as this side's advocate, wrote the name as plain
+  text and asked for that firm's chamber address, so the on-record advocate
+  was never filled (`advocate_fill … on_record=1 filled=0`). The render
+  prompt now carries `ADVOCATE_ON_RECORD_INSTRUCTION` (this side's advocate
+  only through the slot placeholders or tokens; never a name from the
+  documents) and both kickoff prompts `ADVOCATE_ON_RECORD_KICKOFF_NOTE`
+  (never ask for that advocate's details). Advocate questions in the model's
+  own wording ("Additional Advocates on Record", "Chamber Address and
+  Contact", "Appointed Counsel") are now recognised (`question_slot`): dropped
+  when the list covers them, and, with no list, they bring the one "which
+  advocates" question. Only advocate labels, never values, are in prompts.
+  No socket payload change.
+
 - **SIM-237: a draft no longer carries an unpicked advocate's details.**
   With no advocates on record and nobody picked from the chamber directory,
   a model could copy a directory advocate's profile tokens into the

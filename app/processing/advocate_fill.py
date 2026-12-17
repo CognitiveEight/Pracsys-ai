@@ -857,17 +857,49 @@ def covered_variable_keys(
     return keys
 
 
+# Words that make a question title about this side's advocates even when the
+# strict label table does not match it ("Additional Advocates on Record",
+# "Chamber Address and Contact", "Appointed Counsel").
+_QUESTION_ADVOCATE_WORDS = frozenset({
+    "advocate", "advocates", "counsel", "lawyer", "lawyers", "pleader", "vakil",
+    "chamber", "chambers", "aor",
+})
+_QUESTION_OTHER_SIDE_RE = re.compile(r"\b(?:opposing|opposite|other side|rival)\b")
+
+
+def _loose_question_slot(title: str) -> Optional[SlotRef]:
+    """A question title about this side's advocates, read loosely: the
+    advocate's whole entry (``block``), or ``None``. A party's, the other
+    side's or a signatory's question never matches."""
+    s = _normalise_label(title)
+    if not s or _EXCLUDE_RE.search(s) or _QUESTION_OTHER_SIDE_RE.search(s):
+        return None
+    toks = set(s.split())
+    if toks & _QUESTION_ADVOCATE_WORDS or "on record" in s:
+        return SlotRef("onrecord", "block", 1)
+    return None
+
+
 def question_slot(question: Mapping[str, Any]) -> Optional[SlotRef]:
-    """The advocate slot an open question asks for (its title, else its id)."""
+    """The advocate slot an open question asks for (its title, else its id).
+
+    The strict label table first; then a loose read of the title, so a
+    model's own wording for an advocate question is still recognised (and
+    dropped when the turn's advocates cover it).
+    """
     if not isinstance(question, Mapping) or is_advocate_question(question):
         return None
     label = str(question.get("label") or "")
     title = label.split(":", 1)[0].strip().strip("*").strip()
-    for text in (title, str(question.get("id") or "").replace("_", " ")):
-        if text:
-            slot = classify_label(text)
-            if slot is not None:
-                return slot
+    texts = [t for t in (title, str(question.get("id") or "").replace("_", " ")) if t]
+    for text in texts:
+        slot = classify_label(text)
+        if slot is not None:
+            return slot
+    for text in texts:
+        slot = _loose_question_slot(text)
+        if slot is not None:
+            return slot
     return None
 
 

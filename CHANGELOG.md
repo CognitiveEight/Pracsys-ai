@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SIM-237: the "FILED BY" block no longer shows `<Through>` or the party as a placeholder.** The slot instruction offered `<Through>` for a junior's line, and models used it for the plain connector word; with no junior it was left in the draft. A line of only `<Through>` is now "Through" (with the junior's name when there is one), the instruction says the word is plain text (`<Junior Advocate>` names a junior), and it tells the model to write the party's own name in a signature block when the case gives it.
 - **Drafts no longer show a literal `<br>`.** The render model writes a line of only `<br>` as a spacer before signature blocks; HTML is off in every renderer, so the chat showed it as text. `normalize_draft_markdown` now turns such a line into a blank line and an inline `<br>` outside a table into a line break. `<br>` in a table cell is kept (the Word exporter breaks the line there).
 - **SIM-237: the chamber-advocate question is simpler and the reply is read
   by a model.** A chamber of one advocate is now asked a yes/no question

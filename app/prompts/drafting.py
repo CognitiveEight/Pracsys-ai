@@ -2066,9 +2066,15 @@ ADVOCATE_SLOT_LABELS_INSTRUCTION = """ADVOCATE SLOTS (filled automatically after
     <Advocate Details>, on its own line.
   - Number further advocates on record: <Advocate Name 2>, <Enrolment No. 2>.
     Use <Senior Advocate> and <Advocate-on-Record> for those designations,
-    and <Through> for a junior advocate's "through" line.
+    and <Junior Advocate> for a junior advocate's name. The connecting word
+    "Through" (as in "Applicant ... Through ... <Advocate Details>") is plain
+    text, never a placeholder.
   - Never use these labels for a party's, client's or the other side's
-    details, and never invent an advocate's details."""
+    details, and never invent an advocate's details.
+  - A party's own name is never a placeholder when the case or the lawyer's
+    answers give it: in a "FILED BY" or signature block write the party's name
+    (for example "RAVI FICTIONAL, Applicant") above "Through" and the
+    advocate's details."""
 
 # SIM-237: added when the case has advocates on record (or the lawyer picked
 # some) for the side being drafted for. Without it the model took counsel

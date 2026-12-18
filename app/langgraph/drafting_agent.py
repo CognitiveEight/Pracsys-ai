@@ -34,6 +34,7 @@ import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -48,6 +49,8 @@ from app.prompts.drafting import (
     DRAFT_TRANSLATE_INSTRUCTION,
     DRAFTING_CHAT_INSTRUCTION,
     DRAFTING_ROUTER_INSTRUCTION,
+    ADVOCATE_DIRECTORY_KICKOFF_NOTE,
+    ADVOCATE_ON_RECORD_KICKOFF_NOTE,
     PROFILE_TOKEN_INSTRUCTION,
     QUESTION_DEDUP_INSTRUCTION,
     SUGGESTED_DRAFTS_INSTRUCTION,
@@ -206,6 +209,7 @@ _TURN_ADVOCATES: ContextVar[Optional[adv.TurnAdvocates]] = ContextVar(
 )
 ADVOCATE_SELECTION_KEY = "advocates_on_record_selection"
 ADVOCATE_ASKED_KEY = "advocates_question_asked"
+ADVOCATE_REASKED_KEY = "advocates_question_reasked"
 
 
 def _advocate_fill_enabled() -> bool:
@@ -231,12 +235,15 @@ def _mask_turn(text: Optional[str]) -> Optional[str]:
     return out
 
 
-def _unmask_turn(text: Optional[str]) -> Optional[str]:
-    """SIM-237: restore the turn's tokens in model output before it is kept."""
+def _unmask_turn(text: Optional[str], *, draft: bool = False) -> Optional[str]:
+    """SIM-237: restore the turn's tokens in model output before it is kept.
+
+    ``draft`` for the draft's own text: an unpicked directory advocate's token
+    becomes a placeholder there, never that advocate's details."""
     turn = _TURN_ADVOCATES.get()
     if turn is None or turn.ctx is None or not text or "{{" not in text:
         return text
-    out, count = adv.unmask_count(text, turn.ctx)
+    out, count = adv.unmask_count(text, turn.ctx, draft=draft)
     turn.stats.tokens_restored += count
     return out
 
@@ -248,6 +255,20 @@ def _mask_values(values: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if _turn_advocate_ctx() is None:
         return values
     return {k: _mask_turn(v) if isinstance(v, str) else v for k, v in values.items()}
+
+
+def _with_on_record_note(prompt: str) -> str:
+    """SIM-237: add the kickoff's advocates note when this turn has a list
+    (the case's own, or a pick) or a chamber directory to ask from; identity
+    otherwise."""
+    ctx = _turn_advocate_ctx()
+    if ctx is None:
+        return prompt
+    if ctx.on_record:
+        return "{}\n\n{}".format(prompt, ADVOCATE_ON_RECORD_KICKOFF_NOTE)
+    if ctx.directory:
+        return "{}\n\n{}".format(prompt, ADVOCATE_DIRECTORY_KICKOFF_NOTE)
+    return prompt
 
 
 def _with_token_instruction(prompt: str) -> str:
@@ -5025,6 +5046,10 @@ class DraftingAgent:
                         if prior_status not in self._ACTIVE_DRAFT_STATUSES:
                             session_state["draft_status"] = "chatting"
                     else:
+                        # SIM-237: "add the advocate" after a skipped pick.
+                        revision_instruction = await self._apply_revision_advocate_pick(
+                            user_message or "", revision_instruction
+                        )
                         session_state = await self._render_and_attach(
                             case_context=case_context,
                             session_state=session_state or {},
@@ -5450,10 +5475,13 @@ class DraftingAgent:
         """Unmask what the turn stores, carry the two session keys, add the
         reply notice and write the one ``advocate_fill`` line (counts only)."""
         if turn is not None and turn.ctx is not None:
-            for key in ("last_assistant_message", "draft_title", "suggestion_title",
-                        "last_draft_markdown"):
+            for key in ("last_assistant_message", "draft_title", "suggestion_title"):
                 if isinstance(session_state.get(key), str):
                     session_state[key] = _unmask_turn(session_state[key])
+            if isinstance(session_state.get("last_draft_markdown"), str):
+                session_state["last_draft_markdown"] = _unmask_turn(
+                    session_state["last_draft_markdown"], draft=True
+                )
             gathered = session_state.get("gathered_facts")
             if isinstance(gathered, dict):
                 session_state["gathered_facts"] = {
@@ -5471,7 +5499,7 @@ class DraftingAgent:
             if isinstance(doc, dict):
                 for key in ("title", "content"):
                     if isinstance(doc.get(key), str):
-                        doc[key] = _unmask_turn(doc[key])
+                        doc[key] = _unmask_turn(doc[key], draft=key == "content")
         if turn is not None:
             if turn.selection:
                 session_state[ADVOCATE_SELECTION_KEY] = list(turn.selection)
@@ -5538,8 +5566,10 @@ class DraftingAgent:
                 has_main_slot = True
             if adv.resolve_slot(slot, ctx) is not None:
                 continue  # covered by the list or the asker's own entry
-            if directory_route and slot.who in main_slots:
-                continue  # the one advocate question replaces it
+            if ctx.on_record or directory_route:
+                # The case list decides this side's advocates (co-counsel,
+                # senior and AOR included), or the one chamber question does.
+                continue
             kept.append(q)
         for var in variables or []:
             slot = adv.variable_slot(var)
@@ -5555,32 +5585,196 @@ class DraftingAgent:
 
     @staticmethod
     def _append_advocate_question(message: str) -> str:
-        """The fixed question sentence and the numbered directory, in code."""
+        """The fixed question (yes/no for a chamber of one, else the numbered
+        directory), in code."""
         ctx = _turn_advocate_ctx()
         if ctx is None:
             return message
-        block = "\n".join(
-            [adv.ADVOCATE_QUESTION_SENTENCE, ""] + adv.directory_lines(ctx.directory)
-        )
+        block = adv.advocate_question_block(ctx.directory)
         if (message or "").strip():
             return "{}\n\n{}".format(message.rstrip(), block)
         return block
 
+    async def _classify_advocate_reply(
+        self, masked_reply: str, *, revision: bool = False
+    ) -> Optional[Tuple[List[str], str, bool]]:
+        """SIM-237: a model reads the lawyer's reply about the chamber's
+        advocates: ``(ids, status, only_answer)`` or None when the call fails.
+
+        The model sees the reply masked and the options as tokens with their
+        designation, never a name. Its answer is validated in code: a
+        decision from a fixed set and option numbers inside the offered list.
+        ``revision`` reads a revision instruction instead of an answer: only
+        a request to put chamber advocate(s) on the draft counts as a pick.
+        """
+        turn = _TURN_ADVOCATES.get()
+        directory = turn.raw.directory if turn is not None and turn.raw is not None else ()
+        if not directory or not (masked_reply or "").strip():
+            return None
+        options = "\n".join(
+            "{}. {{{{dir{}.name}}}}{}".format(
+                i, i, " ({})".format(e.designation) if e.designation else ""
+            )
+            for i, e in enumerate(directory, start=1)
+        )
+        if revision:
+            task = (
+                "The lawyer is revising a draft. Decide whether this instruction asks "
+                "to put one or more of the OPTIONS on the draft as the advocate(s) for "
+                "the lawyer's own client (for example \"add the advocate name\", "
+                "\"use my chamber's advocate\", \"add option 2\"). With a single "
+                "option, a request to add or use \"the advocate\" for the client is a "
+                "pick of option 1.\n"
+                '- "pick": it asks for that; "picks" lists the option numbers in order.\n'
+                '- "none": anything else, including an advocate that is not in the '
+                "OPTIONS or the other side's advocate."
+            )
+            question = "(no question; this is a revision instruction)"
+        else:
+            task = (
+                "The lawyer was asked which of these OPTIONS (advocates from their own "
+                "chamber) should appear on the draft as the advocate(s) for their "
+                "client.\n"
+                '- "pick": the reply agrees or chooses. With a single option, any yes '
+                "or agreement picks option 1; \"all\" / \"both\" / \"everyone\" picks "
+                'every option; "picks" lists the option numbers in the order given.\n'
+                '- "skip": the reply declines (no, skip, none, not now, leave as '
+                "placeholders), says to go ahead and draft now without choosing "
+                "(\"proceed\", \"draft it\"), or wants only an advocate who is not in "
+                "the OPTIONS.\n"
+                "With several options, a bare yes does not say which: that is "
+                '"unclear".\n'
+                '- "unclear": the reply does not address this question at all (for '
+                "example it only answers other questions)."
+            )
+            question = adv.advocate_question_block(
+                [dc_replace(e, name="{{{{dir{}.name}}}}".format(i))
+                 for i, e in enumerate(directory, start=1)]
+            )
+        prompt = (
+            "Advocates' details appear as tokens like {{dir1.name}}.\n\n"
+            "QUESTION ASKED:\n" + question + "\n\nOPTIONS:\n" + options
+            + "\n\nLAWYER'S REPLY:\n\"\"\"\n" + masked_reply + "\n\"\"\"\n\n"
+            + task
+            + "\n\nAlso set \"only_answer\" to true when the reply contains nothing but "
+            "this decision (no answers to other questions, no other instructions).\n\n"
+            'OUTPUT (strict JSON): {"decision": "pick" | "skip" | "unclear" | "none", '
+            '"picks": [<option numbers>], "only_answer": true | false}'
+        )
+        from app.llm.errors import is_generation_error
+
+        try:
+            raw = await gemini_client.generate(
+                prompt,
+                system_instruction=(
+                    "You classify a lawyer's chat reply about which advocates to put "
+                    "on a legal draft. Output strict JSON only."
+                ),
+                temperature=0.0,
+                max_tokens=2000,
+                response_mime_type="application/json",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.opt(exception=e).warning("advocate reply classification call failed")
+            return None
+        if not raw or is_generation_error(raw):
+            logger.warning("advocate reply classification returned no usable result")
+            return None
+        parsed = _parse_json_object(raw)
+        if not isinstance(parsed, dict):
+            return None
+        decision = str(parsed.get("decision") or "").strip().lower()
+        only_answer = parsed.get("only_answer") is True
+        if decision in ("skip", "unclear", "none"):
+            status = "unclear" if decision == "none" else decision
+            return [], status, only_answer
+        if decision != "pick":
+            return None
+        picks = parsed.get("picks")
+        if not isinstance(picks, list) or not picks:
+            return None
+        ids: List[str] = []
+        for p in picks:
+            if isinstance(p, bool):
+                return None
+            try:
+                n = int(p)
+            except (TypeError, ValueError):
+                return None
+            if not 1 <= n <= len(directory):
+                return None  # out of the offered list: never guess
+            aid = directory[n - 1].advocate_id
+            if aid not in ids:
+                ids.append(aid)
+        return ids[: adv.MAX_ON_RECORD], "ok", only_answer
+
+    async def _apply_revision_advocate_pick(
+        self, user_message: str, instruction: Optional[str] = None
+    ) -> str:
+        """SIM-237: on a revision with a chamber directory and nobody picked,
+        a request to add the chamber's advocate picks them for the session.
+
+        ``user_message`` (masked) is what the model reads; ``instruction`` the
+        revision text to return (default: the message), re-masked against the
+        new list when a pick is made."""
+        text = user_message if instruction is None else instruction
+        turn = _TURN_ADVOCATES.get()
+        if (
+            turn is None or turn.raw is None or turn.raw.on_record
+            or not turn.raw.directory or turn.selection
+        ):
+            return text
+        result = await self._classify_advocate_reply(user_message, revision=True)
+        if result is None or result[1] != "ok" or not result[0]:
+            return text
+        ids = result[0]
+        plain = _unmask_turn(text) or ""  # tokens of the old list, restored
+        turn.selected_ids = list(ids)
+        turn.ctx = adv.resolve_on_record(turn.raw, ids)
+        turn.asked = True
+        if turn.mutations_allowed:
+            turn.selection = list(ids)
+            turn.outcome = "ok"
+        else:
+            turn.outcome = "view"
+            turn.notice = adv.ADVOCATE_VIEW_ONLY_NOTICE
+        return _mask_turn(plain) or text
+
     @staticmethod
-    def _apply_advocate_answer() -> "tuple[bool, bool]":
-        """SIM-237 answer turn: read the pick in code. ``(picked, consumed)``.
+    def _apply_advocate_answer(
+        *,
+        allow_reask: bool = False,
+        classified: Optional[Tuple[List[str], str, bool]] = None,
+    ) -> "tuple[bool, bool, bool]":
+        """SIM-237 answer turn: read the pick in code.
+        ``(picked, consumed, reask)``.
 
         ``consumed`` is true when the reply was only a pick or a skip, so the
-        answer mapper (a model) is not called for it. A skip or an unclear
-        reply closes the question for the session; slots stay placeholders.
+        answer mapper (a model) is not called for it. A skip closes the
+        question for the session; slots stay placeholders. An unclear reply
+        (one that neither picks nor skips, e.g. answers to the other
+        questions only) asks once more when ``allow_reask``; otherwise it
+        closes the question like a skip.
         """
         turn = _TURN_ADVOCATES.get()
         if turn is None:
-            return False, False
+            return False, False, False
         text = turn.answer_text or ""
         directory = turn.raw.directory if turn.raw is not None else ()
-        ids, status = adv.parse_advocate_answer(text, directory)
-        consumed = adv.parse_consumes_message(text)
+        if classified is not None:
+            # The model's reading (validated). An "unclear" one still gets the
+            # code reader, which sees names a mask may leave out (short names).
+            ids, status, consumed = classified
+            if status == "unclear":
+                code_ids, code_status = adv.parse_advocate_answer(text, directory)
+                if code_status == "ok" and code_ids:
+                    ids, status = code_ids, code_status
+        else:
+            # The model call failed: the code reader alone.
+            ids, status = adv.parse_advocate_answer(text, directory)
+            consumed = adv.parse_consumes_message(text)
         turn.asked = True
         if status == "ok" and ids:
             turn.selected_ids = list(ids)
@@ -5592,10 +5786,13 @@ class DraftingAgent:
                 # A view collaborator's pick fills this turn's draft only.
                 turn.outcome = "view"
                 turn.notice = adv.ADVOCATE_VIEW_ONLY_NOTICE
-            return True, consumed
+            return True, consumed, False
+        if status != "skip" and allow_reask and directory:
+            turn.outcome = "reask"
+            return False, consumed, True
         turn.outcome = status if status in ("skip", "unclear") else "unclear"
         turn.notice = adv.ADVOCATE_SKIPPED_NOTICE
-        return False, consumed
+        return False, consumed, False
 
     async def _advocate_docx_pass(
         self, docx_bytes: Optional[bytes], *, route: str
@@ -6002,7 +6199,7 @@ class DraftingAgent:
                 prefilled_facts=prefilled_facts,
             )
             raw = await self._safe_llm_json(
-                prompt=prompt,
+                prompt=_with_on_record_note(prompt),
                 system_instruction=TEMPLATE_KICKOFF_INSTRUCTION,
                 temperature=0.35,
                 max_tokens=12000,
@@ -6079,10 +6276,9 @@ class DraftingAgent:
                 # inputs and that coverage-added fields are never relegated to a
                 # confusing trailing addendum.
                 listed_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
-                if listed_qs:
-                    message = self._merge_full_questions_into_message(
-                        message, listed_qs, draft_title
-                    )
+                message = self._merge_full_questions_into_message(
+                    message, listed_qs, draft_title
+                )
                 if advocate_asked:
                     message = self._append_advocate_question(
                         message
@@ -6198,7 +6394,7 @@ class DraftingAgent:
             draft_title_hint=suggestion_title,
         )
         raw = await self._safe_llm_json(
-            prompt=scoping_prompt,
+            prompt=_with_on_record_note(scoping_prompt),
             system_instruction=TEMPLATE_KICKOFF_INSTRUCTION,
             temperature=0.4,
             max_tokens=12000,
@@ -6225,9 +6421,17 @@ class DraftingAgent:
             message = f"{no_match_prefix}\n\n{message}"
         # SIM-237: a draft without a template may get an advocate block, so
         # with no case list the one advocate question is asked here too.
+        listed_before = len(open_qs)
         open_qs, advocate_asked = self._advocate_kickoff_questions(
             open_qs, [], has_template=False
         )
+        listed_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
+        if len(listed_qs) != listed_before:
+            # Advocate questions were dropped: the message must not still
+            # list them (it is the model's prose until rebuilt here).
+            message = self._merge_full_questions_into_message(
+                message, listed_qs, draft_title
+            )
         if advocate_asked:
             message = self._append_advocate_question(message)
 
@@ -6288,13 +6492,33 @@ class DraftingAgent:
         # the question is settled, and the render keeps the gap visible.
         # SIM-237: the "which advocates" answer is read in code first and the
         # question is taken out of the mapper's list (the mapper is a model;
-        # the message it gets is masked). Asked once: any reply closes it.
+        # the message it gets is masked). A skip closes it; a reply that picks
+        # no one is asked once more, then closes it too.
         advocate_answered = False
         advocate_consumed = False
+        advocate_reask = False
+        advocate_q: Optional[Dict[str, Any]] = None
         if any(adv.is_advocate_question(q) for q in open_qs):
+            advocate_q = next(q for q in open_qs if adv.is_advocate_question(q))
             open_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
-            advocate_answered, advocate_consumed = self._apply_advocate_answer()
-            advocate_answered = advocate_answered or advocate_consumed
+            classified = await self._classify_advocate_reply(user_message)
+            # "Draft now" ("proceed", "to be confirmed") closes the question;
+            # a bare "yes" / "ok" is an answer to it, never "draft now".
+            render_now = self._is_deferral_reply(user_message) or (
+                self._is_render_now_reply(user_message)
+                and not adv.is_bare_yes(user_message)
+            )
+            allow_reask = not session_state.get(ADVOCATE_REASKED_KEY) and not render_now
+            advocate_answered, advocate_consumed, advocate_reask = (
+                self._apply_advocate_answer(allow_reask=allow_reask, classified=classified)
+            )
+            # A "proceed" that closed the question is not new information: it
+            # must still reach the render-now shortcut below.
+            advocate_answered = (advocate_answered or advocate_consumed) and not (
+                render_now and not advocate_answered
+            )
+            if advocate_reask:
+                session_state[ADVOCATE_REASKED_KEY] = True
 
         deferred_count = 0
         if open_qs and (user_message or "").strip() and not advocate_consumed:
@@ -6317,6 +6541,20 @@ class DraftingAgent:
         gathered_anything_new = gathered != gathered_before or advocate_answered
         session_state["gathered_facts"] = gathered
         session_state["open_questions"] = remaining
+
+        if advocate_reask and advocate_q is not None:
+            # SIM-237: the reply picked no advocate and did not skip: ask the
+            # one advocate question again (once), with whatever else is open.
+            # Rendering now would sign the draft with nobody's details.
+            session_state["open_questions"] = remaining + [advocate_q]
+            parts = []
+            if remaining:
+                parts.append(self._compose_questions_message(remaining, draft_title))
+            parts.append(adv.ADVOCATE_REASK_NOTICE)
+            message = self._append_advocate_question("\n\n".join(parts))
+            session_state["draft_status"] = "gathering_info"
+            session_state["last_assistant_message"] = message
+            return session_state
 
         if remaining:
             # Render-now shortcut: a turn that captured nothing new is the
@@ -7964,6 +8202,8 @@ OUTPUT FORMAT:
         case_context: Dict[str, Any],
         session_state: Dict[str, Any],
     ) -> Dict[str, Any]:
+        # SIM-237: "add the advocate" on a draft whose advocate was skipped.
+        user_message = await self._apply_revision_advocate_pick(user_message)
         return await self._render_and_attach(
             case_context=case_context,
             session_state=session_state,
@@ -9512,6 +9752,12 @@ OUTPUT FORMAT:
                 or ""
             ),
             advocate_slot_labels=advocate_ctx is not None,
+            # A chamber directory counts too: this side's advocate is the
+            # lawyer's pick or a placeholder, never counsel from the papers.
+            advocate_on_record=bool(
+                advocate_ctx is not None
+                and (advocate_ctx.on_record or advocate_ctx.directory)
+            ),
         )
         prompt = _with_token_instruction(prompt)
         if revision_base is not None:
@@ -10622,13 +10868,19 @@ OUTPUT FORMAT:
         its Strategic Observations tail; replaces only the question list in
         between. Falls back to the deterministic composer when the message is
         empty or lacks the expected section header."""
+        info = "**Information Required to Complete the Draft:**"
+        strat = "**Strategic Observations:**"
         if not open_questions:
-            return message
+            # Nothing left to ask: drop the model's own question section
+            # (it may list questions removed in code), keep head and tail.
+            if not message or info not in message:
+                return message
+            head, rest = message.split(info, 1)
+            tail = strat + rest.split(strat, 1)[1] if strat in rest else ""
+            return "{}\n\n{}".format(head.rstrip(), tail).strip()
         if not (message or "").strip():
             return self._compose_questions_message(open_questions, draft_title)
 
-        info = "**Information Required to Complete the Draft:**"
-        strat = "**Strategic Observations:**"
         block = self._questions_block(open_questions)
         intro_default = (
             "To finalise the draft, please provide the following details so "

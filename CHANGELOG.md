@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **SIM-237: advocate questions, end to end (scenario matrix).** `tests/test_advocate_scenarios.py` drives whole turns for every route (incompatible template then "a"; chamber of one or several; case list with and without a junior; a second draft in the session; view collaborator; a three-letter name; a profile with only a name; a picked advocate removed from the chamber; no advocates; translation). It found and this fixes: (1) the kickoff message still listed the model's own advocate questions ("Advocate Enrolment Number", "Counsel Contact Details") after they were dropped, because the blank / "(a)" path kept the model's prose: the question list is now rebuilt in code, and an empty list removes the section; (2) with a case list, "Additional Advocates on Record" / co-counsel questions were still asked: any advocate question is dropped when the case list or the chamber question covers it; (3) a bare "yes" to the chamber question counted as "draft now" and closed it (with several advocates it is now asked again); (4) "proceed" while the question was open re-asked the other questions instead of drafting.
+- **SIM-237: the "FILED BY" block no longer shows `<Through>` or the party as a placeholder.** The slot instruction offered `<Through>` for a junior's line, and models used it for the plain connector word; with no junior it was left in the draft. A line of only `<Through>` is now "Through" (with the junior's name when there is one), the instruction says the word is plain text (`<Junior Advocate>` names a junior), and it tells the model to write the party's own name in a signature block when the case gives it.
+- **Drafts no longer show a literal `<br>`.** The render model writes a line of only `<br>` as a spacer before signature blocks; HTML is off in every renderer, so the chat showed it as text. `normalize_draft_markdown` now turns such a line into a blank line and an inline `<br>` outside a table into a line break. `<br>` in a table cell is kept (the Word exporter breaks the line there).
+- **SIM-237: the chamber-advocate question is simpler and the reply is read
+  by a model.** A chamber of one advocate is now asked a yes/no question
+  naming them (`ADVOCATE_YES_NO_TEMPLATE`); several get a shorter numbered
+  question. The reply was read by word rules only, so "Yes, please include
+  both advocates" was unclear and the draft was left with placeholders.
+  `_classify_advocate_reply` now has a model read it: it sees the reply
+  masked and the options as `{{dirN.name}}` tokens (never a name), and its
+  answer is validated in code (a fixed decision set, option numbers inside
+  the offered list); an invalid answer or a failed call falls back to the
+  code reader, which also understands yes / no / all. A revision such as
+  "add the advocate name" after a skipped pick now picks the chamber's
+  advocate (one extra model call on revisions, only on the directory route
+  with nobody picked). On the directory route the kickoff prompt carries
+  `ADVOCATE_DIRECTORY_KICKOFF_NOTE` (do not ask for advocate details or name
+  counsel from the documents as this side's), and the render prompt carries
+  `ADVOCATE_ON_RECORD_INSTRUCTION`, which now lets a revision instruction in
+  the same turn name an advocate.
+- **SIM-237: the drafting side's advocate comes from the case's advocates on
+  record, not from the case documents.** With advocates on record (or a
+  pick), a model took counsel named in the case documents (for example the
+  firm on a reply notice) as this side's advocate, wrote the name as plain
+  text and asked for that firm's chamber address, so the on-record advocate
+  was never filled (`advocate_fill … on_record=1 filled=0`). The render
+  prompt now carries `ADVOCATE_ON_RECORD_INSTRUCTION` (this side's advocate
+  only through the slot placeholders or tokens; never a name from the
+  documents) and both kickoff prompts `ADVOCATE_ON_RECORD_KICKOFF_NOTE`
+  (never ask for that advocate's details). Advocate questions in the model's
+  own wording ("Additional Advocates on Record", "Chamber Address and
+  Contact", "Appointed Counsel") are now recognised (`question_slot`): dropped
+  when the list covers them, and, with no list, they bring the one "which
+  advocates" question. Only advocate labels, never values, are in prompts.
+  No socket payload change.
+
+- **SIM-237: a draft no longer carries an unpicked advocate's details.**
+  With no advocates on record and nobody picked from the chamber directory,
+  a model could copy a directory advocate's profile tokens into the
+  signature block, and they were restored, so the draft showed one
+  advocate's name with another directory advocate's chamber address, mobile
+  and email. In the draft (delivered Markdown, the stored draft and the Word
+  file's own placeholders) only the advocates used this turn (the list on
+  record or the pick, and the asker's own entry) are restored now; any
+  other profile token becomes a plain `<Advocate …>` placeholder. Text
+  outside the draft is unchanged.
+- **SIM-237: an unclear reply to "Which advocate(s) should appear on this
+  draft?" asks once more.** A reply that neither picks nor skips (for
+  example one answering only the other questions) used to close the
+  question as a skip. It now keeps the question open and asks it again
+  once (`ADVOCATE_REASK_NOTICE`, session flag `advocates_question_reasked`);
+  a second unclear reply, "skip", "proceed" or "leave it as placeholders"
+  closes it as before. No socket payload change.
+
 ### Changed
 
 - **SIM-245: revise a draft that has pending tracked changes or comments.**

@@ -12,7 +12,10 @@ defects:
 - headings deeper than ``###`` that some renderers print as ``####`` text;
 - stand-alone ``---`` rules that come out as literal dashes;
 - ``(a)`` sub-clauses written under a list item without a list marker, which
-  CommonMark folds into the parent item's text.
+  CommonMark folds into the parent item's text;
+- ``<br>`` outside a table (HTML is off everywhere, so it shows as text): a
+  line of only ``<br>`` becomes a blank line, and one inside a line a line
+  break. In a table cell it stays: the Word exporter breaks the line there.
 
 ``normalize_draft_markdown`` repairs those, and only those, line by line. It
 is pure, idempotent and never calls a model; fenced code is left untouched.
@@ -51,6 +54,8 @@ _TABLE_LINE_RE = re.compile(r"^\s{0,3}\|")
 _SEPARATOR_CELL_RE = re.compile(r"^\s*:?-{1,}:?\s*$")
 _CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 _LIST_ITEM_RE = re.compile(r"^(\s*)([-*+]|\d{1,3}[.)])(\s+)\S")
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_BR_ONLY_LINE_RE = re.compile(r"^\s*(?:<br\s*/?>\s*)+$", re.IGNORECASE)
 _SUBCLAUSE_RE = re.compile(r"^(\s+)(\((?:[a-z]|[ivxl]{1,5})\)\s+\S.*)$")
 
 
@@ -205,6 +210,21 @@ def normalize_draft_markdown(markdown: str) -> str:
             out.append(line)
             i += 1
             continue
+
+        # "<br>" outside a table: a spacer line is a blank line; one inside a
+        # line is a hard line break (two trailing spaces).
+        if _BR_ONLY_LINE_RE.match(line):
+            out.append("")
+            i += 1
+            continue
+        if _BR_TAG_RE.search(line):
+            pieces = [pc.strip() for pc in _BR_TAG_RE.split(line)]
+            pieces = [pc for pc in pieces if pc]
+            lead = line[: len(line) - len(line.lstrip())]
+            if pieces:
+                pieces[0] = lead + pieces[0]
+                lines[i : i + 1] = ["{}  ".format(pc) for pc in pieces[:-1]] + [pieces[-1]]
+                line = _unescape_placeholders(lines[i])
 
         # Stand-alone rules: drop them when they cannot be a setext underline.
         if _RULE_RE.match(line) and (not out or not out[-1].strip()):

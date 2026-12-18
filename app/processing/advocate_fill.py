@@ -34,15 +34,27 @@ MAX_DIRECTORY = 50
 
 ADVOCATE_QUESTION_TEXT = "Which advocate(s) should appear on this draft?"
 # Appended in code to the kickoff message; the kickoff model never sees names.
+# A chamber of several advocates gets this sentence and the numbered list.
 ADVOCATE_QUESTION_SENTENCE = (
-    "Which advocate(s) should appear on this draft? Reply with the numbers or "
-    "names from this list, in the order they should appear, or say \"skip\" "
-    "to leave the advocate details as placeholders:"
+    "Which of your chamber's advocates should appear on this draft? Reply with "
+    "the number(s), for example \"1\" or \"1 and 2\", \"all\", or \"no\" to "
+    "leave the advocate details as placeholders:"
+)
+# A chamber of one advocate gets a yes/no question naming them.
+ADVOCATE_YES_NO_TEMPLATE = (
+    "Should {who}, from your chamber, appear as the advocate on this draft? "
+    "Reply \"yes\" or \"no\"."
 )
 # Reply sentences (fixed; never carry a name).
 ADVOCATE_SKIPPED_NOTICE = (
     "I have left the advocate details in this draft as placeholders. You can "
     "set the case's advocates on record in the case settings."
+)
+# Said once when a reply to the advocate question picked no one and did not
+# skip; the question block follows it.
+ADVOCATE_REASK_NOTICE = (
+    "I could not tell from your reply which advocate(s) should appear on this "
+    "draft, so I am asking once more."
 )
 ADVOCATE_VIEW_ONLY_NOTICE = (
     "The advocates you picked apply to this draft only; they are not saved to "
@@ -620,20 +632,45 @@ def unmask(text: str, ctx: Optional[AdvocateContext]) -> str:
     return unmask_count(text, ctx)[0]
 
 
-def unmask_count(text: str, ctx: Optional[AdvocateContext]) -> Tuple[str, int]:
-    """:func:`unmask` plus the number of tokens restored."""
+# The placeholder a draft gets for a token it may not carry (draft mode).
+_FIELD_PLACEHOLDERS = {
+    "name": "<Advocate Name>",
+    "enrolment": "<Advocate Enrolment No.>",
+    "bar_council": "<Advocate Bar Council>",
+    "designation": "<Advocate Designation>",
+    "mobile": "<Advocate Mobile>",
+    "email": "<Advocate Email>",
+    "chamber_address": "<Advocate Chamber Address>",
+}
+
+
+def unmask_count(
+    text: str, ctx: Optional[AdvocateContext], *, draft: bool = False
+) -> Tuple[str, int]:
+    """:func:`unmask` plus the number of tokens restored.
+
+    ``draft`` is for text that becomes the draft itself. There, only the
+    advocates the draft uses (the list used this turn and the asker's own
+    entry) are restored. A directory advocate nobody picked, or a token with
+    no value, becomes a plain ``<Advocate …>`` placeholder: a draft must never
+    carry an unpicked advocate's details, and never a raw token.
+    """
     if ctx is None or not text or "{{" not in text:
         return text, 0
     values = _token_values(ctx)
-    if not values:
+    if not values and not draft:
         return text, 0
     count = 0
 
     def _sub(m: "re.Match[str]") -> str:
         nonlocal count
         raw = m.group(0)
-        canonical = "{{{{{}.{}}}}}".format(m.group(1).lower(), m.group(4).lower())
+        owner = m.group(1).lower()
+        field_name = m.group(4).lower()
+        canonical = "{{{{{}.{}}}}}".format(owner, field_name)
         value = values.get(canonical)
+        if draft and (value is None or owner.startswith("dir")):
+            return _FIELD_PLACEHOLDERS.get(field_name, "<Advocate Details>")
         if value is None:
             return raw
         count += 1
@@ -641,6 +678,11 @@ def unmask_count(text: str, ctx: Optional[AdvocateContext]) -> Tuple[str, int]:
         return value.upper() if inner.isupper() else value
 
     return PROFILE_TOKEN_RE.sub(_sub, text), count
+
+
+def unmask_draft(text: str, ctx: Optional[AdvocateContext]) -> str:
+    """:func:`unmask_count` in draft mode, for stored draft text."""
+    return unmask_count(text, ctx, draft=True)[0]
 
 
 def has_token(text: str) -> bool:
@@ -682,7 +724,7 @@ def _value_for_label(
 
 
 def _fill_line(line: str, ctx: AdvocateContext, stats: FillStats) -> str:
-    line, restored = unmask_count(line, ctx)
+    line, restored = unmask_count(line, ctx, draft=True)
     stats.tokens_restored += restored
 
     own = _OWN_LINE_RE.match(line)
@@ -751,8 +793,25 @@ def fill_markdown(markdown: str, ctx: Optional[AdvocateContext]) -> Tuple[str, F
             in_fence = not in_fence
             out.append(line)
             continue
+        if not in_fence:
+            # A line of only "<Through>": the "Through" line, with the junior's
+            # name when there is one; otherwise the bare connector before the
+            # counsel's block ("Applicant / Through / <Advocate Details>"),
+            # never a placeholder left in the draft.
+            m = _THROUGH_LINE_RE.match(line)
+            if m:
+                junior = ctx.assisting.name if ctx.assisting is not None else ""
+                out.append("{}Through{}{}".format(
+                    m.group(1), " " + junior if junior else "", m.group(2)))
+                stats.filled += 1
+                continue
         out.append(line if in_fence else _fill_line(line, ctx, stats))
     return "\n".join(out), stats
+
+
+_THROUGH_LINE_RE = re.compile(
+    r"^(\s*)(?:<\s*through\s*>|\[\s*through\s*\])(\s*\\?)$", re.IGNORECASE
+)
 
 
 # ---------------------------------------------------------------------------
@@ -777,8 +836,9 @@ def docx_values(hits: Iterable[Any], ctx: Optional[AdvocateContext]) -> Dict[str
         if not raw or raw in out:
             continue
         if PROFILE_TOKEN_RE.fullmatch(raw):
-            restored, n = unmask_count(raw, ctx)
-            if n:
+            # Draft mode: an unpicked advocate's token becomes a placeholder.
+            restored, _n = unmask_count(raw, ctx, draft=True)
+            if restored != raw:
                 out[raw] = restored
             continue
         if kind not in ("angle", "bracket", "handlebar", "paren_label"):
@@ -820,17 +880,49 @@ def covered_variable_keys(
     return keys
 
 
+# Words that make a question title about this side's advocates even when the
+# strict label table does not match it ("Additional Advocates on Record",
+# "Chamber Address and Contact", "Appointed Counsel").
+_QUESTION_ADVOCATE_WORDS = frozenset({
+    "advocate", "advocates", "counsel", "lawyer", "lawyers", "pleader", "vakil",
+    "chamber", "chambers", "aor",
+})
+_QUESTION_OTHER_SIDE_RE = re.compile(r"\b(?:opposing|opposite|other side|rival)\b")
+
+
+def _loose_question_slot(title: str) -> Optional[SlotRef]:
+    """A question title about this side's advocates, read loosely: the
+    advocate's whole entry (``block``), or ``None``. A party's, the other
+    side's or a signatory's question never matches."""
+    s = _normalise_label(title)
+    if not s or _EXCLUDE_RE.search(s) or _QUESTION_OTHER_SIDE_RE.search(s):
+        return None
+    toks = set(s.split())
+    if toks & _QUESTION_ADVOCATE_WORDS or "on record" in s:
+        return SlotRef("onrecord", "block", 1)
+    return None
+
+
 def question_slot(question: Mapping[str, Any]) -> Optional[SlotRef]:
-    """The advocate slot an open question asks for (its title, else its id)."""
+    """The advocate slot an open question asks for (its title, else its id).
+
+    The strict label table first; then a loose read of the title, so a
+    model's own wording for an advocate question is still recognised (and
+    dropped when the turn's advocates cover it).
+    """
     if not isinstance(question, Mapping) or is_advocate_question(question):
         return None
     label = str(question.get("label") or "")
     title = label.split(":", 1)[0].strip().strip("*").strip()
-    for text in (title, str(question.get("id") or "").replace("_", " ")):
-        if text:
-            slot = classify_label(text)
-            if slot is not None:
-                return slot
+    texts = [t for t in (title, str(question.get("id") or "").replace("_", " ")) if t]
+    for text in texts:
+        slot = classify_label(text)
+        if slot is not None:
+            return slot
+    for text in texts:
+        slot = _loose_question_slot(text)
+        if slot is not None:
+            return slot
     return None
 
 
@@ -860,19 +952,50 @@ def directory_lines(directory: Sequence[AdvocateEntry]) -> List[str]:
     return lines
 
 
+def advocate_question_block(directory: Sequence[AdvocateEntry]) -> str:
+    """The question as the lawyer reads it: yes/no for a chamber of one,
+    else the sentence and the numbered list."""
+    if len(directory) == 1:
+        entry = directory[0]
+        who = (
+            "{} ({})".format(entry.name, entry.designation)
+            if entry.designation else entry.name
+        )
+        return ADVOCATE_YES_NO_TEMPLATE.format(who=who)
+    return "\n".join([ADVOCATE_QUESTION_SENTENCE, ""] + directory_lines(directory))
+
+
 def advocate_question(directory: Sequence[AdvocateEntry]) -> Dict[str, str]:
     """The open question, built in code from the directory."""
     return {
         "id": ADVOCATE_QUESTION_ID,
-        "label": "\n".join([ADVOCATE_QUESTION_TEXT] + directory_lines(directory)),
+        "label": advocate_question_block(directory),
         "classification": "Critical",
     }
 
 
 _SKIP_RE = re.compile(
-    r"^(?:skip|none|no one|nobody|later|not now|leave it|leave them)"
-    r"(?: (?:it|for now|now|please|thanks|thank you))*$"
+    r"^(?:skip|none|no one|nobody|later|not now|leave it|leave them|no|nope|nah"
+    r"|no need|not needed|dont|do not)"
+    r"(?: (?:it|for now|now|please|thanks|thank you|leave it|skip it|placeholders"
+    r"|keep placeholders|leave placeholders))*$"
 )
+# A reply that opens with a yes. Read as "use them" only when the answer is
+# unambiguous: a chamber of one, or "all"/"both" for several.
+_YES_RE = re.compile(
+    r"^(?:yes|y|yeah|yep|yup|ya|haan|han|ha|ok|okay|sure|correct|right|please do"
+    r"|go ahead|of course|definitely|absolutely)(?![a-z0-9])"
+)
+_ALL_RE = re.compile(r"(?<![a-z0-9])(?:all|both|everyone|all of them)(?![a-z0-9])")
+# A reply that opens with a no (and is not "No. 1"): a skip.
+_NO_LEAD_RE = re.compile(r"^(?:no|nope|nah|skip)(?![a-z0-9])(?! \d)")
+# Bare yes/no replies, with polite filler only (the whole reply is the answer).
+_YES_NO_FILLER = frozenset({
+    "yes", "y", "yeah", "yep", "yup", "ya", "haan", "han", "ha", "ok", "okay",
+    "sure", "please", "thanks", "thank", "you", "do", "go", "ahead", "all",
+    "both", "include", "them", "him", "her", "it", "use", "add", "correct",
+    "right", "of", "course", "definitely", "absolutely",
+})
 _NUMBER_FILLER = frozenset({
     "and", "also", "option", "options", "no", "number", "numbers", "advocate",
     "advocates", "pick", "choose", "select", "use", "the", "only", "both", "then",
@@ -905,18 +1028,30 @@ def parse_advocate_answer(
 ) -> Tuple[List[str], str]:
     """Map a reply to directory ids, in code: ``(ids, status)``.
 
-    ``status`` is ``ok``, ``skip`` (skip / none / later / not now) or
+    ``status`` is ``ok``, ``skip`` (no / skip / none / later / not now) or
     ``unclear``. A reply made only of numbers ("1", "1 and 3", "1, 3")
-    indexes the offered list. Otherwise a directory name, or a surname that
-    only one entry has, found in the reply. The order is as written.
+    indexes the offered list. A reply opening with a yes picks the one
+    advocate of a chamber of one, or every advocate with "all"/"both";
+    "all" alone does too. Otherwise a directory name, or a surname that only
+    one entry has, found in the reply. The order is as written.
     """
     norm = _norm_words(text)
     if not norm or not directory:
         return [], "unclear"
-    if _SKIP_RE.match(norm):
+    if _SKIP_RE.match(norm) or _NO_LEAD_RE.match(norm):
         return [], "skip"
 
-    words = [w for w in norm.split() if w not in _NUMBER_FILLER]
+    words = [
+        w for w in norm.split() if w not in _NUMBER_FILLER and w not in _YES_NO_FILLER
+    ]
+    yes = bool(_YES_RE.match(norm))
+    wants_all = bool(_ALL_RE.search(norm)) and (
+        yes or all(w in _YES_NO_FILLER for w in norm.split())
+    )
+    if (yes and len(directory) == 1) or wants_all:
+        everyone = [e.advocate_id for e in directory[:MAX_ON_RECORD]]
+        return list(dict.fromkeys(everyone)), "ok"
+
     if words and all(w.isdigit() for w in words):
         ids: List[str] = []
         for w in words:
@@ -963,14 +1098,27 @@ def parse_advocate_answer(
     return ids, "ok"
 
 
+def is_bare_yes(text: str) -> bool:
+    """True for a reply that is only a yes ("yes", "ok", "yes please")."""
+    norm = _norm_words(text)
+    return bool(norm) and bool(_YES_RE.match(norm)) and all(
+        w in _YES_NO_FILLER for w in norm.split()
+    )
+
+
 def parse_consumes_message(text: str) -> bool:
-    """True when the reply is only a pick or a skip (no other answers in it)."""
+    """True when the reply is only a pick or a skip (no other answers in it):
+    numbers, a bare yes / no / all, or a skip."""
     norm = _norm_words(text)
     if not norm:
         return True
     if _SKIP_RE.match(norm):
         return True
-    words = [w for w in norm.split() if w not in _NUMBER_FILLER]
+    if all(w in _YES_NO_FILLER for w in norm.split()):
+        return True
+    words = [
+        w for w in norm.split() if w not in _NUMBER_FILLER and w not in _YES_NO_FILLER
+    ]
     return bool(words) and all(w.isdigit() for w in words)
 
 

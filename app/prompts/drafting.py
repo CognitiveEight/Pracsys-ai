@@ -2066,9 +2066,56 @@ ADVOCATE_SLOT_LABELS_INSTRUCTION = """ADVOCATE SLOTS (filled automatically after
     <Advocate Details>, on its own line.
   - Number further advocates on record: <Advocate Name 2>, <Enrolment No. 2>.
     Use <Senior Advocate> and <Advocate-on-Record> for those designations,
-    and <Through> for a junior advocate's "through" line.
+    and <Junior Advocate> for a junior advocate's name. The connecting word
+    "Through" (as in "Applicant ... Through ... <Advocate Details>") is plain
+    text, never a placeholder.
   - Never use these labels for a party's, client's or the other side's
-    details, and never invent an advocate's details."""
+    details, and never invent an advocate's details.
+  - A party's own name is never a placeholder when the case or the lawyer's
+    answers give it: in a "FILED BY" or signature block write the party's name
+    (for example "RAVI FICTIONAL, Applicant") above "Through" and the
+    advocate's details."""
+
+# SIM-237: added when the case has advocates on record (or the lawyer picked
+# some) for the side being drafted for. Without it the model took counsel
+# named in the case documents (another firm's notice, a reply notice) as
+# this side's advocate, wrote that name as plain text, and the on-record
+# advocate was never filled.
+ADVOCATE_ON_RECORD_INSTRUCTION = """ADVOCATES ON RECORD (this side's advocates are known and are filled automatically):
+  - Wherever the draft names, appoints or signs for the advocate(s) acting for
+    the party you draft for (appointment, vakalatnama, memo of appearance,
+    acceptance, "through" line, signature block), write the advocate slot
+    placeholders above, or the advocate tokens if any are given, and nothing
+    else.
+  - This holds even when the case documents, gathered facts or the lawyer's
+    earlier answers name another advocate or law firm as this party's
+    counsel: never write that name, enrolment number, firm, address, phone or
+    email for this party's advocate.
+  - Only a revision instruction given in this turn that itself names an
+    advocate for this party overrides this; then write what it says.
+  - The other side's advocates, as named in the documents, stay as written."""
+
+# SIM-237: the kickoff's version (questions and summary, no draft yet).
+ADVOCATE_ON_RECORD_KICKOFF_NOTE = (
+    "ADVOCATES ON RECORD: the advocate(s) acting for the party you draft for "
+    "are already on record and are filled into the draft automatically. Do "
+    "not ask for their name, enrolment number, chamber or office address, "
+    "phone, email, or for additional advocates, and do not name any advocate "
+    "or law firm from the case documents as this party's counsel in the "
+    "message or the gathered facts."
+)
+
+# SIM-237: the kickoff's note when the case has no list but the chamber has
+# advocates: the lawyer is asked in code which of them to use.
+ADVOCATE_DIRECTORY_KICKOFF_NOTE = (
+    "ADVOCATES: the lawyer will be asked separately, after your message, which "
+    "advocate(s) from their chamber act for the party you draft for, and their "
+    "details are filled into the draft automatically. Do not ask for an "
+    "advocate's name, enrolment number, chamber or office address, phone, "
+    "email, or for additional or co-counsel, and do not name any advocate or "
+    "law firm from the case documents as this party's counsel in the message "
+    "or the gathered facts."
+)
 
 # SIM-237: added to a prompt only when the text in it carries a token.
 PROFILE_TOKEN_INSTRUCTION = (
@@ -2096,6 +2143,7 @@ def build_draft_render_prompt(
     guardrail_level: Optional[str] = None,
     template_document_type: Optional[str] = None,
     advocate_slot_labels: bool = False,
+    advocate_on_record: bool = False,
 ) -> str:
     """Build the user prompt for final draft rendering.
 
@@ -2112,6 +2160,9 @@ def build_draft_render_prompt(
     `advocate_slot_labels` (SIM-237) adds ADVOCATE_SLOT_LABELS_INSTRUCTION:
     the fixed labels for advocate slots, filled afterwards in code. Labels
     only; no advocate's details are ever in this prompt.
+    `advocate_on_record` (with it) adds ADVOCATE_ON_RECORD_INSTRUCTION: this
+    side's advocates come only from those slots, never from counsel named in
+    the case documents.
     """
     role_upper = (role or DEFAULT_WORKSPACE_ROLE).strip().upper()
     document_class = infer_document_class(draft_title, template_document_type)
@@ -2442,6 +2493,8 @@ genuinely missing.
     advocate_block = (
         "\n" + ADVOCATE_SLOT_LABELS_INSTRUCTION + "\n" if advocate_slot_labels else ""
     )
+    if advocate_slot_labels and advocate_on_record:
+        advocate_block += ADVOCATE_ON_RECORD_INSTRUCTION + "\n"
 
     return f"""WORKSPACE ROLE: {role_upper}
 MODE: {mode}

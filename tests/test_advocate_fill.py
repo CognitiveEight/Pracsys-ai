@@ -1319,3 +1319,22 @@ async def test_revision_with_list_never_classifies(monkeypatch):
 def test_code_reader_fallback(reply, count, expected):
     directory = adv.context_from_request({"advocateDirectory": DIRECTORY[:count]}).directory
     assert adv.parse_advocate_answer(reply, directory) == expected
+
+
+def test_through_line_is_the_connector():
+    md = ("FILED BY:\n\nRAVI FICTIONAL  \nApplicant  \n<Through>  \n<Advocate Details>\n\n"
+          "Counsel for the Applicant\n")
+    out, _stats = adv.fill_markdown(md, _ctx(on_record=[ENTRY_3]))
+    assert "<Through>" not in out
+    assert "Applicant  \nThrough  \nKavya Sampleton  \nAdvocate" in out
+    out, _stats = adv.fill_markdown(md, _ctx(on_record=[ENTRY_3], assisting=JUNIOR))
+    assert "\nThrough Arjun Juniorly  \nKavya Sampleton" in out
+    # Idempotent; an inline "Through: <Through>" still names the junior.
+    assert adv.fill_markdown(out, _ctx(on_record=[ENTRY_3], assisting=JUNIOR))[0] == out
+    inline, _s = adv.fill_markdown("Through: <Through>", _ctx(assisting=JUNIOR))
+    assert inline == "Through: Arjun Juniorly"
+
+
+def test_slot_instruction_wording():
+    assert "<Through>" not in ADVOCATE_SLOT_LABELS_INSTRUCTION
+    assert "never a placeholder" in ADVOCATE_SLOT_LABELS_INSTRUCTION

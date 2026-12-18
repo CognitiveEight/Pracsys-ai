@@ -793,8 +793,25 @@ def fill_markdown(markdown: str, ctx: Optional[AdvocateContext]) -> Tuple[str, F
             in_fence = not in_fence
             out.append(line)
             continue
+        if not in_fence:
+            # A line of only "<Through>": the "Through" line, with the junior's
+            # name when there is one; otherwise the bare connector before the
+            # counsel's block ("Applicant / Through / <Advocate Details>"),
+            # never a placeholder left in the draft.
+            m = _THROUGH_LINE_RE.match(line)
+            if m:
+                junior = ctx.assisting.name if ctx.assisting is not None else ""
+                out.append("{}Through{}{}".format(
+                    m.group(1), " " + junior if junior else "", m.group(2)))
+                stats.filled += 1
+                continue
         out.append(line if in_fence else _fill_line(line, ctx, stats))
     return "\n".join(out), stats
+
+
+_THROUGH_LINE_RE = re.compile(
+    r"^(\s*)(?:<\s*through\s*>|\[\s*through\s*\])(\s*\\?)$", re.IGNORECASE
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1096,14 @@ def parse_advocate_answer(
         if aid not in ids:
             ids.append(aid)
     return ids, "ok"
+
+
+def is_bare_yes(text: str) -> bool:
+    """True for a reply that is only a yes ("yes", "ok", "yes please")."""
+    norm = _norm_words(text)
+    return bool(norm) and bool(_YES_RE.match(norm)) and all(
+        w in _YES_NO_FILLER for w in norm.split()
+    )
 
 
 def parse_consumes_message(text: str) -> bool:

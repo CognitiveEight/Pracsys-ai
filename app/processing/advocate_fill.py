@@ -1098,6 +1098,14 @@ def parse_advocate_answer(
     return ids, "ok"
 
 
+def is_bare_yes(text: str) -> bool:
+    """True for a reply that is only a yes ("yes", "ok", "yes please")."""
+    norm = _norm_words(text)
+    return bool(norm) and bool(_YES_RE.match(norm)) and all(
+        w in _YES_NO_FILLER for w in norm.split()
+    )
+
+
 def parse_consumes_message(text: str) -> bool:
     """True when the reply is only a pick or a skip (no other answers in it):
     numbers, a bare yes / no / all, or a skip."""

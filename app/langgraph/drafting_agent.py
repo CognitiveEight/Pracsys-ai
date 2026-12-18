@@ -5566,8 +5566,10 @@ class DraftingAgent:
                 has_main_slot = True
             if adv.resolve_slot(slot, ctx) is not None:
                 continue  # covered by the list or the asker's own entry
-            if directory_route and slot.who in main_slots:
-                continue  # the one advocate question replaces it
+            if ctx.on_record or directory_route:
+                # The case list decides this side's advocates (co-counsel,
+                # senior and AOR included), or the one chamber question does.
+                continue
             kept.append(q)
         for var in variables or []:
             slot = adv.variable_slot(var)
@@ -5637,7 +5639,11 @@ class DraftingAgent:
                 "or agreement picks option 1; \"all\" / \"both\" / \"everyone\" picks "
                 'every option; "picks" lists the option numbers in the order given.\n'
                 '- "skip": the reply declines (no, skip, none, not now, leave as '
-                "placeholders) or wants only an advocate who is not in the OPTIONS.\n"
+                "placeholders), says to go ahead and draft now without choosing "
+                "(\"proceed\", \"draft it\"), or wants only an advocate who is not in "
+                "the OPTIONS.\n"
+                "With several options, a bare yes does not say which: that is "
+                '"unclear".\n'
                 '- "unclear": the reply does not address this question at all (for '
                 "example it only answers other questions)."
             )
@@ -6270,10 +6276,9 @@ class DraftingAgent:
                 # inputs and that coverage-added fields are never relegated to a
                 # confusing trailing addendum.
                 listed_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
-                if listed_qs:
-                    message = self._merge_full_questions_into_message(
-                        message, listed_qs, draft_title
-                    )
+                message = self._merge_full_questions_into_message(
+                    message, listed_qs, draft_title
+                )
                 if advocate_asked:
                     message = self._append_advocate_question(
                         message
@@ -6416,9 +6421,17 @@ class DraftingAgent:
             message = f"{no_match_prefix}\n\n{message}"
         # SIM-237: a draft without a template may get an advocate block, so
         # with no case list the one advocate question is asked here too.
+        listed_before = len(open_qs)
         open_qs, advocate_asked = self._advocate_kickoff_questions(
             open_qs, [], has_template=False
         )
+        listed_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
+        if len(listed_qs) != listed_before:
+            # Advocate questions were dropped: the message must not still
+            # list them (it is the model's prose until rebuilt here).
+            message = self._merge_full_questions_into_message(
+                message, listed_qs, draft_title
+            )
         if advocate_asked:
             message = self._append_advocate_question(message)
 
@@ -6488,15 +6501,22 @@ class DraftingAgent:
         if any(adv.is_advocate_question(q) for q in open_qs):
             advocate_q = next(q for q in open_qs if adv.is_advocate_question(q))
             open_qs = [q for q in open_qs if not adv.is_advocate_question(q)]
-            allow_reask = not session_state.get(ADVOCATE_REASKED_KEY) and not (
-                self._is_render_now_reply(user_message)
-                or self._is_deferral_reply(user_message)
-            )
             classified = await self._classify_advocate_reply(user_message)
+            # "Draft now" ("proceed", "to be confirmed") closes the question;
+            # a bare "yes" / "ok" is an answer to it, never "draft now".
+            render_now = self._is_deferral_reply(user_message) or (
+                self._is_render_now_reply(user_message)
+                and not adv.is_bare_yes(user_message)
+            )
+            allow_reask = not session_state.get(ADVOCATE_REASKED_KEY) and not render_now
             advocate_answered, advocate_consumed, advocate_reask = (
                 self._apply_advocate_answer(allow_reask=allow_reask, classified=classified)
             )
-            advocate_answered = advocate_answered or advocate_consumed
+            # A "proceed" that closed the question is not new information: it
+            # must still reach the render-now shortcut below.
+            advocate_answered = (advocate_answered or advocate_consumed) and not (
+                render_now and not advocate_answered
+            )
             if advocate_reask:
                 session_state[ADVOCATE_REASKED_KEY] = True
 
@@ -10848,13 +10868,19 @@ OUTPUT FORMAT:
         its Strategic Observations tail; replaces only the question list in
         between. Falls back to the deterministic composer when the message is
         empty or lacks the expected section header."""
+        info = "**Information Required to Complete the Draft:**"
+        strat = "**Strategic Observations:**"
         if not open_questions:
-            return message
+            # Nothing left to ask: drop the model's own question section
+            # (it may list questions removed in code), keep head and tail.
+            if not message or info not in message:
+                return message
+            head, rest = message.split(info, 1)
+            tail = strat + rest.split(strat, 1)[1] if strat in rest else ""
+            return "{}\n\n{}".format(head.rstrip(), tail).strip()
         if not (message or "").strip():
             return self._compose_questions_message(open_questions, draft_title)
 
-        info = "**Information Required to Complete the Draft:**"
-        strat = "**Strategic Observations:**"
         block = self._questions_block(open_questions)
         intro_default = (
             "To finalise the draft, please provide the following details so "

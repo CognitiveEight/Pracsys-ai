@@ -24,7 +24,6 @@ class AgentConfig:
     """Configuration for an agent."""
 
     name: str
-    model: str = "gpt-4"
     temperature: float = 0.7
     max_tokens: int = 2000
     system_prompt: Optional[str] = None

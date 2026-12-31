@@ -12,6 +12,7 @@ from loguru import logger
 
 from app.ai.usage import record_search_queries
 from app.core.config import settings
+from app.llm.stack import google_allowed
 
 
 _retriever: Optional[Any] = None
@@ -28,7 +29,7 @@ def _get_retriever() -> Optional[Any]:
     global _retriever
     if _retriever is not None:
         return _retriever
-    if not (settings.gcp_project_id and settings.vertex_search_data_store_id):
+    if not is_configured():
         return None
     try:
         # Imported lazily so the absence of the optional dependency does
@@ -63,7 +64,11 @@ def is_configured() -> bool:
     may then conclude "not found" from the other sources alone. Configured but
     unusable (package missing, init failed) is a failure.
     """
-    return bool(settings.gcp_project_id and settings.vertex_search_data_store_id)
+    return bool(
+        google_allowed()  # AI_STACK=aws switches every Google AI service off
+        and settings.gcp_project_id
+        and settings.vertex_search_data_store_id
+    )
 
 
 async def _search(query: str) -> Tuple[List[Dict[str, str]], bool, Optional[BaseException]]:

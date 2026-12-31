@@ -2,10 +2,17 @@
 Application configuration management.
 """
 
-from typing import List, Optional
+from pathlib import Path
+from typing import List, Literal, Optional
 
-from pydantic import SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    SettingsConfigDict,
+)
+
+_AI_STACK_DIR = Path(__file__).resolve().parents[1] / "ai_stacks"
 
 
 class Settings(BaseSettings):
@@ -14,6 +21,35 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        """With AI_STACK set, its file wins over the environment and .env, so
+        one word switches everything and no leftover setting can mix stacks."""
+        rest = (env_settings, dotenv_settings, file_secret_settings)
+        found = (source().get("ai_stack") for source in (env_settings, dotenv_settings))
+        name = str(next((v for v in found if v is not None), "")).strip().lower()
+        if not name:
+            return (init_settings, *rest)
+        path = _AI_STACK_DIR / f"{name}.env"
+        if not name.isalnum() or not path.is_file():
+            raise ValueError(f"AI_STACK={name!r}: expected google or aws")
+        stack = DotEnvSettingsSource(settings_cls, env_file=path, env_file_encoding="utf-8")
+        return (init_settings, stack, *rest)
+
+    # The whole AI side in one word: "google" (Gemini, Vision, Speech-to-Text)
+    # or "aws" (Claude, Nova embeddings on Bedrock, Textract, Transcribe). Loads
+    # app/ai_stacks/<name>.env over the settings below; the other stack is
+    # refused at startup and on every call (app/llm/stack.py). Unset: the
+    # individual settings apply. Switching needs a restart.
+    ai_stack: Optional[Literal["google", "aws"]] = None
+
+    @field_validator("ai_stack", mode="before")
+    @classmethod
+    def _normalise_ai_stack(cls, value):
+        return (str(value).strip().lower() or None) if value is not None else None
 
     # Application Configuration
     app_name: str = "simplertoday"
@@ -240,8 +276,8 @@ class Settings(BaseSettings):
     # without a deploy. Leave unset to use the built-in defaults — and note those
     # defaults must be verified against Google's published pricing pages (cited
     # in pricing.py). Free tiers are not modelled; cost is an upper bound.
-    ocr_price_per_1k_units: Optional[float] = None  # Vision text_detection
-    stt_price_per_minute: Optional[float] = None  # Speech-to-Text V2 / Chirp 3
+    ocr_price_per_1k_units: Optional[float] = None  # the OCR_PROVIDER in use
+    stt_price_per_minute: Optional[float] = None  # the SPEECH_PROVIDER in use
     search_price_per_1k_queries: Optional[float] = None  # Vertex AI Search
     grounding_price_per_1k_requests: Optional[float] = None  # Google Search grounding
     embed_price_per_million_tokens: Optional[float] = None  # Gemini embeddings
@@ -482,6 +518,21 @@ class Settings(BaseSettings):
     # assistingAdvocate), ask once when the case has no list, and mask the
     # values in every later prompt. Off: every helper is the identity.
     advocate_profile_fill_enabled: bool = True
+    # Which cloud reads scans and transcribes audio. Independent of each other
+    # and of the LLM settings; an unknown value stops the service at start-up.
+    # There is no fallback between them: a document goes only to the cloud
+    # chosen here. "aws" uses AWS_REGION and the standard AWS credential chain.
+    ocr_provider: Literal["google", "aws"] = "google"
+    speech_provider: Literal["google", "aws"] = "google"
+    # Amazon Transcribe reads audio from S3: a private bucket in AWS_REGION.
+    # Clips are deleted after each job; also set a 1-day expiry rule on
+    # transcribe_audio_temp/ in case a job is abandoned.
+    aws_audio_bucket: Optional[str] = None
+    # AWS documents a one-hour maximum per file; longer audio is cut into windows.
+    transcribe_window_seconds: float = Field(default=3300.0, ge=120.0, le=3600.0)
+    transcribe_poll_seconds: float = 5.0
+    # Longest wait for one job, or twice the clip's length if that is longer.
+    transcribe_job_timeout_seconds: float = 1800.0
     chirp_region: str = "us"  # Speech-to-Text V2 regional endpoint (us / eu / asia)
     audio_languages: str = (
         "en-IN,hi-IN"  # Comma-separated language codes (Chirp 3 diarization-supported)

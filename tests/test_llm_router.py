@@ -8,12 +8,13 @@ from __future__ import annotations
 import asyncio
 import ast
 import pathlib
+import re
 from typing import List
 
 import pytest
 
 from app.ai.gemini_client import ModelClient, is_generation_error
-from app.ai.usage import capture_usage, llm_price, primary_model
+from app.ai.usage import capture_usage, llm_price, primary_model, record_usage
 from app.core.config import settings
 from app.llm import router as router_mod
 from app.llm.base import Provider
@@ -367,6 +368,7 @@ def test_default_routing_is_unchanged_gemini(monkeypatch):
     c = ModelClient()
     c.router.reload()
     assert [str(p) for p in c.router.routing.chain("anything")] == [f"gemini:{settings.gemini_model}"]
+    assert [str(p) for p in c.router.routing.grounding] == [f"gemini:{settings.gemini_model}"]
     assert str(c.router.embedding_profile()).startswith("gemini:")
 
 
@@ -395,3 +397,119 @@ async def test_reraise_if_cancelled_on_a_real_task():
     from app.llm import errors
 
     errors.reraise_if_cancelled()  # running task, not cancelled: no-op
+
+
+# -- model options and defaults (SIM-312) ---------------------------------------
+
+
+@pytest.mark.parametrize("key, value", [
+    ("send_temperature", "no"), ("min_output_tokens", 0), ("min_output_tokens", True),
+    ("embed_batch_size", "96"), ("json_mode_style", "tool"),
+])
+def test_invalid_model_options_are_reported(client, monkeypatch, key, value):
+    monkeypatch.setattr(settings, "llm_model_options", {"m1": {key: value}})
+    client.router.reload()
+    assert any(m == "m1" and key in why for m, why in client.router.problems())
+    with pytest.raises(RuntimeError, match=key):  # llm_default is set: startup stops
+        client.initialize()
+
+
+def test_grounding_follows_the_option(client, monkeypatch):
+    monkeypatch.setattr(settings, "llm_default", "gate0:some-model")
+    monkeypatch.setattr(settings, "llm_fallbacks", None)
+    monkeypatch.setattr(settings, "llm_grounding_profiles", None)
+    monkeypatch.setattr(settings, "llm_model_options", {"some-model": {"grounding": True}})
+    client.router.reload()
+    assert [str(p) for p in client.router.routing.grounding] == ["gate0:some-model"]
+    # The option also wins over a Gemini name.
+    monkeypatch.setattr(settings, "llm_default", "gate0:gemini-x")
+    monkeypatch.setattr(settings, "llm_model_options", {"gemini-x": {"grounding": False}})
+    client.router.reload()
+    assert client.router.routing.grounding == []
+
+
+async def test_non_gemini_default_never_grounds_on_gemini(client, monkeypatch):
+    monkeypatch.setattr(settings, "llm_default", "openai:m1")
+    monkeypatch.setattr(settings, "llm_fallbacks", None)
+    monkeypatch.setattr(settings, "llm_grounding_profiles", None)
+    client.router.reload()
+    assert client.router.routing.grounding == []
+    assert await client.generate_grounded("latest judgment") == ("", [])
+    assert not FakeProvider.calls
+
+
+def test_usage_fallback_is_the_default_model(client, monkeypatch):
+    monkeypatch.setattr(settings, "llm_default", "openai:m1")
+    monkeypatch.setattr(settings, "llm_pricing_overrides", {"m1": [100.0, 200.0]})
+    client.router.reload()
+    assert primary_model(None) == "m1"
+    with capture_usage() as usage:
+        record_usage(1_000_000, 1_000_000)
+    assert primary_model(usage) == "m1"
+    assert llm_price(usage)["price"] == pytest.approx(300.0)
+
+
+async def test_embedding_batch_size_option(client, monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "embedding_model", "emb")
+    monkeypatch.setattr(settings, "embedding_dimensions", 2)
+    monkeypatch.setattr(settings, "llm_model_options", {"emb": {"embed_batch_size": 96}})
+    client.router.reload()
+    sizes = []
+
+    async def embed(self, texts, model, task, dimensions):
+        sizes.append(len(texts))
+        return [[float(t), 1.0] for t in texts]
+
+    monkeypatch.setattr(FakeA, "embed", embed)
+    out = await client.router.embed([str(i) for i in range(100)], "document")
+    assert sizes == [96, 4]
+    assert [round(v[0] / v[1]) for v in out] == list(range(100))
+
+
+async def test_embedding_calls_run_in_parallel_in_order_and_stop_on_failure(client, monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "embedding_model", "emb")
+    monkeypatch.setattr(settings, "embedding_dimensions", 2)
+    monkeypatch.setattr(settings, "embedding_max_attempts", 1)
+    monkeypatch.setattr(settings, "llm_model_options",
+                        {"emb": {"embed_batch_size": 1, "embed_concurrency": 3}})
+    client.router.reload()
+    running, peak, calls = 0, 0, 0
+
+    async def embed(self, texts, model, task, dimensions):
+        nonlocal running, peak, calls
+        calls += 1
+        running += 1
+        peak = max(peak, running)
+        n = float(texts[0])
+        await asyncio.sleep(0.001 * (9 - n))  # later ones finish first
+        running -= 1
+        if n == 99:
+            raise ProviderError("down", transient=False)
+        return [[n, 1.0]]
+
+    monkeypatch.setattr(FakeA, "embed", embed)
+    out = await client.router.embed([str(i) for i in range(9)], "document")
+    assert peak == 3 and [round(v[0] / v[1]) for v in out] == list(range(9))
+
+    calls = 0
+    with pytest.raises(EmbeddingError):
+        await client.router.embed(["99"] + ["8"] * 50, "document")
+    assert calls < 20 and running >= 0
+
+
+@pytest.mark.parametrize("failure", [ProviderError("bad", transient=False), "hang"])
+async def test_small_task_route_falls_back(client, monkeypatch, failure):
+    monkeypatch.setattr(settings, "gemini_request_timeout_seconds", 0.05)
+    monkeypatch.setattr(settings, "llm_routes", {"rerank": ["openai:small", "bedrock:large"]})
+    client.router.reload()
+    FakeProvider.script = {"small": [failure], "large": [("yes", "ok")]}
+    assert await client.generate("q", task="rerank") == "yes"
+    assert [c[1] for c in FakeProvider.calls] == ["small", "large"]
+
+
+def test_agents_name_no_model():
+    root = pathlib.Path(__file__).resolve().parents[1] / "app" / "agents"
+    for path in root.rglob("*.py"):
+        assert not re.search(r"gpt-|gemini-\d|claude-", path.read_text(encoding="utf-8")), path

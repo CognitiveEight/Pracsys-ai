@@ -1,5 +1,12 @@
 """
-OCR for scanned evidence: Google Cloud Vision, tuned for full pages.
+OCR for scanned evidence: Google Cloud Vision or Amazon Textract, tuned for
+full pages.
+
+``OCR_PROVIDER`` picks the engine (``google`` by default). ``ocr_image`` and
+``ocr_word_boxes`` are the only two functions that call one; everything else
+here is shared. A failed read never goes to the other provider: that would send
+a client's document to a cloud nobody chose. The notes below describe Vision;
+Textract's call is in ``app/processing/ocr_textract.py``.
 
 Three things here differ from the original single ``text_detection`` call, and
 each has a fallback to the original behaviour, so no PDF that read before can
@@ -19,8 +26,8 @@ stop reading:
    say so instead of silently storing misread text.
 
 Transient Vision failures (unavailable, deadline, quota) are retried once.
-Every billed call is recorded with ``record_ocr_units`` here, the single
-Vision call site.
+Every billed Vision call is recorded with ``record_ocr_units`` here, its single
+call site.
 """
 
 from __future__ import annotations
@@ -78,7 +85,7 @@ class OcrResult:
 
     text: str = ""
     confidence: Optional[float] = None  # mean word confidence, document mode only
-    mode: str = ""  # "document" | "text"
+    mode: str = ""  # "document" | "text" | "textract"
     error: Optional[str] = None
 
     @property
@@ -100,7 +107,13 @@ _client_key: Optional[str] = None
 
 
 class OcrUnavailable(RuntimeError):
-    """Vision is not installed or not configured; the message says which."""
+    """The engine is not installed or not configured; the message says which."""
+
+
+def ocr_provider() -> str:
+    from app.core.config import settings
+
+    return settings.ocr_provider
 
 
 def _api_key() -> str:
@@ -254,6 +267,11 @@ def layout_text(response: Any) -> Optional[str]:
         words, rightward = _words(response)
     except Exception:
         return None
+    return _layout_words(words, rightward)
+
+
+def _layout_words(words: List[_Word], rightward: bool) -> Optional[str]:
+    """:func:`layout_text` over words from any engine."""
     if len(words) < 8 or not rightward or _has_column_gutter(words):
         return None
     # Chain words into lines left to right; following the chain tolerates a
@@ -330,13 +348,35 @@ def ocr_word_boxes(image_bytes: bytes) -> List[Tuple[float, float, float, float,
     """Every word Vision reads, as ``(x0, y0, x1, y1, text)`` in image pixels.
 
     Used by the template scan reader (SIM-206), which needs positions, not
-    just text. Billed like any other Vision read; raises on failure.
+    just text. Billed like any other read; raises on failure.
     """
+    if ocr_provider() == "aws":
+        from app.processing.ocr_textract import read
+
+        return [word[:5] for word in read(image_bytes).words]
     response = _call("document_text_detection", image_bytes)
     if response.error.message:
         raise RuntimeError("GCP Vision API error: {}".format(response.error.message))
     words, _rightward = _words(response)
     return [(w.x0, w.y0, w.x1, w.y1, w.text) for w in words]
+
+
+def _ocr_image_textract(image_bytes: bytes) -> OcrResult:
+    """Textract has one text mode, so there is no second call to fall back to."""
+    from app.processing.ocr_textract import read
+
+    try:
+        page = read(image_bytes)
+    except OcrUnavailable as err:
+        return OcrResult(error=str(err))
+    except Exception as err:
+        return OcrResult(error=f"Amazon Textract error: {err}")
+    # Textract keeps punctuation inside its words, so every word is followed
+    # by a space.
+    words = [_Word(x0, x1, y0, y1, text, True) for x0, y0, x1, y1, text, _ltr in page.words]
+    upright = bool(words) and sum(w[5] for w in page.words) >= 0.95 * len(words)
+    text = _layout_words(words, upright) or page.text
+    return OcrResult(text, page.confidence, "textract") if text else OcrResult()
 
 
 def ocr_image(image_bytes: bytes) -> OcrResult:
@@ -345,6 +385,8 @@ def ocr_image(image_bytes: bytes) -> OcrResult:
     ``document_text_detection`` first; if it errors or reads nothing, the
     original ``text_detection`` call, so an image that read before still reads.
     """
+    if ocr_provider() == "aws":
+        return _ocr_image_textract(image_bytes)
     errors: List[str] = []
     try:
         response = _call("document_text_detection", image_bytes)

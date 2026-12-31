@@ -29,6 +29,7 @@ from loguru import logger
 
 from app.ai.usage import current_feature
 from app.core.config import settings
+from app.llm.config import default_model
 from app.llm.errors import (  # noqa: F401  (re-exported for callers)
     GENERATION_ERROR_PREFIXES,
     EmbeddingError,
@@ -110,7 +111,7 @@ class ModelClient:
             getattr(settings, name, None)
             for name in ("llm_default", "llm_routes", "llm_fallbacks", "llm_grounding_profiles")
         ) or (settings.embedding_provider or "gemini") != "gemini" or bool(
-            getattr(settings, "gate0_enforce", False)
+            getattr(settings, "gate0_enforce", False) or getattr(settings, "ai_stack", None)
         )
         if problems:
             detail = "; ".join(f"{p}: {r}" for p, r in problems)
@@ -141,7 +142,7 @@ class ModelClient:
         try:
             return self.router.primary_profile().model
         except Exception:
-            return settings.gemini_model
+            return default_model()
 
     @property
     def model(self) -> Optional[str]:

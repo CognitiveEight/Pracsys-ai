@@ -10,6 +10,20 @@ and no feature code changes.
 With no `LLM_*` settings, every call goes to `gemini:$GEMINI_MODEL` and behaves
 exactly as before.
 
+## One switch: `AI_STACK`
+
+`AI_STACK=google` or `AI_STACK=aws` selects models, embeddings, OCR and speech
+together from `app/ai_stacks/<name>.env`, over any other setting, and refuses
+the other side. To use different models on a side, edit that file. Leave
+`AI_STACK` unset to set everything by hand as described below.
+
+After a switch, each case is copied into the new side's evidence collection the
+first time it is used: a delay and a billed embedding, once per case. Run
+`scripts/reindex_chunks.py --from-collection <other collection>` to do them all
+beforehand. **Before enabling `AI_STACK` for the first time, delete evidence
+collections left over from an earlier model change**: they may hold documents
+deleted since, and would be copied back.
+
 ## How a call is routed
 
 ```
@@ -253,6 +267,11 @@ EMBEDDING_MODEL=gemini-embedding-001
   | `extra_body` | backend-specific parameters, passed through unchanged |
   | `family: "anthropic"` | Claude rules: no `temperature` with thinking, no thinking in JSON mode (LiteLLM forces a tool call for JSON on Claude) |
   | `family: "gemini"` / `gemini: true` | Gemini features for a group whose name hides it |
+  | `send_temperature: false` | Never send `temperature` (current Claude rejects it) |
+  | `min_output_tokens: 8192` | Raise smaller output budgets, within `max_output_tokens` |
+  | `json_mode_style: "prompt"` | Ask for JSON in the prompt, not with `response_format` |
+  | `embed_batch_size: 96` | Most texts per embedding call |
+  | `embed_concurrency: 10` | Embedding calls sent at once (default 1). For models that take one text per backend call, such as Amazon Nova and Titan |
   | `cohere_input_type: true` | Cohere query/document embedding type (automatic for names containing `cohere`) |
 
   An unconfigured non-Gemini model gets a plain OpenAI request.
@@ -376,9 +395,9 @@ Supported models:
    This is billed. It copies every chunk (id, text, metadata, exact-term
    vector) into the new collection and re-embeds only the dense vector.
 2. Deploy the new settings.
-3. **Delete the old collection.** A workspace purge only reaches the configured
-   collections, so a stale copy would keep deleted case data. That is a
-   compliance problem, not just clutter.
+3. **Delete the old collection** unless you will switch back to it. Deletions
+   and purges reach every `<name>_evidence_v1*` collection that existed when the
+   service started.
 
 ## Cost
 

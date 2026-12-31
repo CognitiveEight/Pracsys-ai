@@ -131,6 +131,44 @@ before reading now (old vs new over 147 real PDFs: 0 regressions):
 
 Offline coverage: `tests/test_ocr.py` (fake Vision client; no calls made).
 
+### One switch: AI_STACK=google or aws
+
+`AI_STACK` loads `app/ai_stacks/<name>.env` over every other setting and
+`app/llm/stack.py` keeps the two sides apart. Unset, the individual settings
+apply.
+
+- **Nothing may cross sides**, not even as a fallback. A new Google or AWS AI
+  call needs a check against the stack, like `vertex_ai_search.is_configured`.
+- **A new setting that picks an AI service goes in both stack files**, and in
+  `_SWITCHED` in `tests/test_ai_stack.py`; otherwise a leftover `.env` value
+  leaks through. Model names live only in the stack files. No secrets there.
+- **Each side has its own evidence collection.** Writes and deletions go
+  through `_delete_from_other_spaces`, so a document never survives, or comes
+  back in an old version, on the side not in use. After a switch
+  `_copy_from_other_spaces` re-embeds a case on first use.
+- Draft files stay on Google Cloud Storage under both.
+
+Offline coverage: `tests/test_ai_stack.py`.
+
+### OCR and speech run on Google or AWS
+
+`OCR_PROVIDER` and `SPEECH_PROVIDER` (`google` by default, or `aws`) pick the
+engine; the two are independent. Only the engine call differs
+(`app/processing/ocr_textract.py`, `app/processing/speech_transcribe.py`);
+reading order, page notes, windowing, stitching and speaker correction are
+shared, so fix those once, in `ocr.py` / `audio_transcription.py`.
+
+- **Never fall back from one cloud to the other.** It would send a client's
+  document to a cloud nobody chose.
+- Blocking AWS clients come from `app/llm/providers/aws.sync_client`, on the
+  standard AWS credential chain. A Bedrock API key does not work for them.
+- Transcribe needs `AWS_AUDIO_BUCKET`. Every clip, transcript file and job
+  record is deleted after the job; the bucket also needs a 1-day expiry rule.
+- Rates and gate0 meter labels follow the provider (`pricing.py`,
+  `gate0_meter.py`).
+
+Offline coverage: `tests/test_ocr_speech_providers.py`.
+
 ### Spreadsheet evidence is data, not prose
 
 An `.xlsx`/`.xlsm` is parsed **once** into a typed `TableSet`
@@ -622,8 +660,8 @@ touching it.
 - **Under `GATE0_ENFORCE` nothing may bypass gate0.** A new model call
   path must go through the router, so the governance check applies.
 - **An embedding provider, model or dimension change is a new collection.**
-  Migrate with `scripts/reindex_chunks.py --from-collection` and delete the
-  old collection, which a purge does not reach.
+  Migrate with `scripts/reindex_chunks.py --from-collection`. Deletions and
+  purges reach every `<name>_evidence_v1*` collection found at startup.
 
 Offline coverage: `tests/test_llm_router.py`, `tests/test_llm_providers.py`.
 For a live, billed check, run `scripts/smoke_llm_providers.py`.

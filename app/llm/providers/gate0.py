@@ -20,6 +20,13 @@ governed gateway adds:
     backend's reasoning control);
   - ``grounding: true`` sends ``web_search_options`` (LiteLLM's provider-neutral
     web search);
+  - ``send_temperature: false`` never sends ``temperature``;
+  - ``min_output_tokens`` raises a smaller output budget (thinking tokens
+    share it), within ``max_output_tokens``;
+  - ``json_mode_style: "prompt"`` asks for JSON in the system prompt instead of
+    ``response_format``, for models that reject a forced tool call;
+  - ``embed_batch_size`` caps the texts per embedding call, and
+    ``embed_concurrency`` sends that many calls at once;
   - ``extra_body`` passes backend-specific parameters through unchanged;
   - ``family`` names a vendor whose protocol needs special handling.
   Two families have it. ``gemini`` (also inferred from a name containing
@@ -36,6 +43,7 @@ governed gateway adds:
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -177,8 +185,10 @@ class Gate0Provider(OpenAIChatProvider):
                 params.pop("response_format", None)
         else:
             thinking = _thinking_enabled(model)
-            if thinking and family == "anthropic" and request.json_mode:
-                # JSON on Claude is a forced tool call, which thinking forbids.
+            prompt_json = opts.get("json_mode_style") == "prompt"
+            if thinking and family == "anthropic" and request.json_mode and not prompt_json:
+                # response_format on Claude is a forced tool call, which
+                # thinking forbids.
                 thinking = False
             if thinking:
                 params["reasoning_effort"] = _reasoning_level(request)
@@ -196,6 +206,7 @@ class Gate0Provider(OpenAIChatProvider):
             if request.grounding and opts.get("grounding"):
                 params["web_search_options"] = {}
                 params.pop("response_format", None)
+        self._apply_model_options(params, request, opts)
         model_extra = opts.get("extra_body")
         if isinstance(model_extra, dict):
             # Backend-specific parameters from configuration (e.g. a vLLM
@@ -206,6 +217,27 @@ class Gate0Provider(OpenAIChatProvider):
         if extra:
             params["extra_body"] = extra
         return params
+
+    @staticmethod
+    def _apply_model_options(
+        params: Dict[str, Any], request: LLMRequest, opts: Dict[str, Any]
+    ) -> None:
+        """What the model's configuration says it accepts. Applied last, so it
+        wins over the family rules."""
+        if opts.get("json_mode_style") == "prompt" and params.pop("response_format", None):
+            if request.json_schema:
+                # The JSON instruction is already in the system message.
+                params["messages"][0]["content"] += (
+                    "\n\nThe JSON must match this JSON Schema:\n"
+                    + json.dumps(request.json_schema, ensure_ascii=False)
+                )
+        if opts.get("send_temperature") is False:
+            params.pop("temperature", None)
+        floor = opts.get("min_output_tokens")
+        if floor:
+            cap = opts.get("max_output_tokens")
+            wanted = max(int(params["max_tokens"]), int(floor))
+            params["max_tokens"] = min(wanted, int(cap)) if cap else wanted
 
     async def _create(self, client: Any, params: Dict[str, Any]) -> Any:
         raw = await client.chat.completions.with_raw_response.create(**params)
@@ -237,8 +269,8 @@ class Gate0Provider(OpenAIChatProvider):
 
     @staticmethod
     def _sources(response: Any) -> List[Dict[str, Any]]:
-        """Grounding sources from OpenAI-style ``url_citation`` annotations,
-        grouped per URL with the answer segments each one supports."""
+        """Grounding sources from OpenAI-style ``url_citation`` annotations or
+        Claude's citations, grouped per URL with the answer segments each one supports."""
         try:
             message = response.choices[0].message
         except Exception:
@@ -260,6 +292,19 @@ class Gate0Provider(OpenAIChatProvider):
                 supports = entry.setdefault("supports", [])
                 if len(supports) < 5:
                     supports.append(text[start:end].strip())
+        # Claude's web search: LiteLLM keeps its citations here, not as
+        # annotations. One list per answer segment.
+        fields = getattr(message, "provider_specific_fields", None)
+        groups = (fields.get("citations") if isinstance(fields, dict) else None) or []
+        for cite in (c for group in groups if isinstance(group, list) for c in group):
+            url = str(cite.get("url") or "").strip() if isinstance(cite, dict) else ""
+            if not url:
+                continue
+            entry = by_url.setdefault(url, {"title": str(cite.get("title") or "").strip(), "url": url})
+            segment = str(cite.get("supported_text") or "").strip()
+            supports = entry.setdefault("supports", [])
+            if segment and segment not in supports and len(supports) < 5:
+                supports.append(segment)
         return list(by_url.values())
 
     def _result(self, response: Any, model: str, headers: Any = None) -> LLMResult:

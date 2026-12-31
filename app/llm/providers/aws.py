@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
+from importlib.util import find_spec
 from typing import Any, Dict, List, Optional
 
 from app.ai.usage import record_embed_tokens
@@ -63,6 +65,40 @@ def _aws_session():
 
         _session = aioboto3.Session()
     return _session
+
+
+_sync_clients: Dict[tuple, Any] = {}
+_sync_clients_lock = threading.Lock()
+
+
+def sync_client(service: str, *, read_timeout: float) -> Any:
+    """A shared blocking client for a non-model AWS service (Textract,
+    Transcribe, S3) in ``AWS_REGION``. For worker threads only. It lives here
+    so the AWS SDK and its credential chain stay in one module.
+
+    Throttled calls back off and retry inside the client (Textract allows 5
+    calls a second in Mumbai).
+    """
+    import boto3
+    from botocore.config import Config
+
+    key = (service, (settings.aws_region or "").strip(), float(read_timeout))
+    with _sync_clients_lock:
+        if key not in _sync_clients:
+            _sync_clients[key] = boto3.client(
+                service,
+                region_name=key[1],
+                config=Config(
+                    connect_timeout=10,
+                    read_timeout=read_timeout,
+                    retries={"mode": "standard", "max_attempts": 6},
+                ),
+            )
+        return _sync_clients[key]
+
+
+def sync_sdk_installed() -> bool:
+    return find_spec("boto3") is not None
 
 
 def _to_error(exc: Exception) -> ProviderError:

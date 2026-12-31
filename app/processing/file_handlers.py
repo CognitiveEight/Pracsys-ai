@@ -355,7 +355,7 @@ class FileProcessor:
 
     @staticmethod
     def extract_text_from_image(image_data: bytes, mark_pages: bool = False) -> str:
-        """Extract text from an image with Google Cloud Vision OCR.
+        """Extract text from an image with the configured OCR engine.
 
         With ``mark_pages`` the text read is preceded by ``--- Page 1 ---``:
         a photo or scan is one page, and citations name it (SIM-192).
@@ -383,9 +383,21 @@ class FileProcessor:
         """The full OCR result (text, mean word confidence, mode) for an image."""
         from app.processing.ocr import OcrResult, ocr_image
 
-        if not GCP_OCR_AVAILABLE:
-            return OcrResult(error="[Image content - GCP Vision API not available]")
+        reason = FileProcessor.ocr_unavailable_reason()
+        if reason:
+            return OcrResult(error=reason)
         return ocr_image(image_data)
+
+    @staticmethod
+    def ocr_unavailable_reason() -> Optional[str]:
+        """The sentinel for an OCR engine that cannot run here, or None."""
+        from app.processing.ocr import ocr_provider
+
+        if ocr_provider() == "aws":
+            from app.processing.ocr_textract import unavailable_reason
+
+            return unavailable_reason()
+        return None if GCP_OCR_AVAILABLE else "[Image content - GCP Vision API not available]"
 
     # Service-account OCR auth helpers removed (API key only).
 
@@ -438,7 +450,7 @@ class FileProcessor:
                 return scrubbed
 
             # Boilerplate-dominated / image-based → OCR the page images.
-            if PDF2IMAGE_AVAILABLE and GCP_OCR_AVAILABLE:
+            if PDF2IMAGE_AVAILABLE and not FileProcessor.ocr_unavailable_reason():
                 logger.info(
                     "Text layer is boilerplate-dominated ({} real chars over {} "
                     "pages); attempting OCR on PDF pages",
@@ -450,7 +462,7 @@ class FileProcessor:
                 )
             else:
                 logger.warning(
-                    "PDF appears to be image-based but pdf2image or GCP Vision API not available"
+                    "PDF appears to be image-based but pdf2image or the OCR engine is not available"
                 )
                 return (
                     scrubbed

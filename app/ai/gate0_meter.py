@@ -58,6 +58,12 @@ _KINDS: Dict[str, tuple] = {
     ),
 }
 
+# Labels whose engine is chosen in settings -> (setting, service label on AWS).
+_AWS_SERVICES: Dict[str, tuple] = {
+    "OCR": ("ocr_provider", "aws-textract"),
+    "STT": ("speech_provider", "aws-transcribe"),
+}
+
 _queue: List[Dict[str, Any]] = []
 _queue_lock = threading.Lock()
 _task: Optional[asyncio.Task] = None
@@ -97,6 +103,11 @@ def build_record(label: str, quantity: float) -> Optional[Dict[str, Any]]:
     if spec is None:
         return None
     usage_kind, unit_kind, service, price_arg = spec
+    provider = "google"
+    if label in _AWS_SERVICES:
+        setting, aws_service = _AWS_SERVICES[label]
+        if getattr(settings, setting, "google") == "aws":
+            provider, service = "aws", aws_service
     from app.ai.pricing import service_price_for
     from app.ai.usage import current_feature
 
@@ -111,7 +122,7 @@ def build_record(label: str, quantity: float) -> Optional[Dict[str, Any]]:
         "task_source": None,
         "classifier_confidence": None,
         "requested_model": service,
-        "routed_provider": "google",
+        "routed_provider": provider,
         "routed_model": service,
         "status": "success",
         "error_code": None,

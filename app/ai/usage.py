@@ -90,16 +90,16 @@ class UsageAccumulator:
         cost: Optional[float] = None,
     ) -> None:
         """Add one generation's tokens, priced by ``model`` (default: the
-        configured Gemini model). ``cost`` — an authoritative USD figure from a
+        configured default model). ``cost`` — an authoritative USD figure from a
         gateway — replaces the table price; it is split into input/output in
         the table's proportion so the per-side fields still add up to it.
         Negative/None values are treated as 0."""
         from app.ai.pricing import price_for
-        from app.core.config import settings
+        from app.llm.config import default_model
 
         in_tok = max(int(prompt_tokens or 0), 0)
         out_tok = max(int(output_tokens or 0), 0)
-        name = model or settings.gemini_model
+        name = model or default_model()
         price = price_for(name, in_tok, out_tok)
         if cost is not None and cost >= 0:
             table_total = price["inputPrice"] + price["outputPrice"]
@@ -230,7 +230,7 @@ def llm_price(usage: Any) -> "dict[str, float]":
     the configured Gemini model, which is what every scope used to be.
     """
     from app.ai.pricing import price_for
-    from app.core.config import settings
+    from app.llm.config import default_model
 
     in_tok = int(getattr(usage, "input_tokens", 0) or 0)
     out_tok = int(getattr(usage, "output_tokens", 0) or 0)
@@ -243,17 +243,17 @@ def llm_price(usage: Any) -> "dict[str, float]":
             "outputPrice": out_price,
             "price": round(in_price + out_price, 6),
         }
-    return price_for(settings.gemini_model, in_tok, out_tok)
+    return price_for(default_model(), in_tok, out_tok)
 
 
 def primary_model(usage: Any) -> str:
     """The model that did most of a scope's work (for ``aiModel`` labels)."""
-    from app.core.config import settings
+    from app.llm.config import default_model
 
     models = getattr(usage, "models", None)
     if isinstance(models, dict) and models:
         return max(models.items(), key=lambda kv: kv[1])[0]
-    return settings.gemini_model
+    return default_model()
 
 
 def begin_usage() -> "tuple[object, UsageAccumulator]":
@@ -445,7 +445,7 @@ def forget_workspace_usage(workspace_id: str) -> None:
 
 
 def record_ocr_units(units: int = 1) -> None:
-    """Report Vision OCR units (1 per image, 1 per OCR'd PDF page)."""
+    """Report OCR units (1 per image, 1 per OCR'd PDF page)."""
     _record_service_unit("OCR", units, lambda acc: acc.add_ocr_units(units))
 
 

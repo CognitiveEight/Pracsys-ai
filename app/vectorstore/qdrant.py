@@ -112,10 +112,18 @@ class QdrantStore:
         # dimensions): vectors from different models are not comparable, so a
         # model change writes to a new collection rather than mixing spaces.
         # The pre-portability space keeps its original name (no re-index).
+        # Under AI_STACK the name always follows the model: one fixed name would
+        # mix both sides. A configured name is then a past collection.
+        own_space = f"{self.collection_name}_evidence_v1{embedding_space_suffix()}"
         self.chunks_collection = (
-            settings.qdrant_chunks_collection
-            or f"{self.collection_name}_evidence_v1{embedding_space_suffix()}"
+            own_space if settings.ai_stack else settings.qdrant_chunks_collection or own_space
         )
+        # Evidence collections of other embedding models found at startup (the
+        # other AI_STACK, or a past model). Never searched, but a deletion must
+        # reach them, and a case is copied out of them after a switch.
+        self.other_chunk_collections: List[str] = []
+        # Per workspace: serialises evidence writes/deletes with that copy.
+        self._evidence_locks: Dict[str, asyncio.Lock] = {}
         # Spreadsheet rows and per-workbook manifests (app/processing/tables.py).
         self.tables_collection = (
             settings.qdrant_tables_collection
@@ -190,6 +198,7 @@ class QdrantStore:
             )
         self._ensure_payload_indexes_sync()
         self._ensure_chunks_collection_sync()
+        self.other_chunk_collections = self._find_other_chunk_collections(collection_names)
         self._ensure_tables_collection_sync()
         self._ensure_trust_collection_sync()
 
@@ -239,6 +248,33 @@ class QdrantStore:
                 },
             )
         self._ensure_payload_indexes_sync(self.chunks_collection)
+
+    def _find_other_chunk_collections(self, names: Sequence[str]) -> List[str]:
+        base = f"{self.collection_name}_evidence_v1"
+        return sorted(
+            n
+            for n in names
+            if (n in (base, settings.qdrant_chunks_collection) or n.startswith(f"{base}__"))
+            and n != self.chunks_collection
+        )
+
+    def _evidence_lock(self, workspace_id: str) -> asyncio.Lock:
+        return self._evidence_locks.setdefault(workspace_id, asyncio.Lock())
+
+    async def _delete_from_other_spaces(self, flt: Filter) -> None:
+        """Delete matching chunks from every other embedding space. Raises, so
+        a compliance purge retries; a collection dropped meanwhile is fine."""
+        for name in list(self.other_chunk_collections):
+            try:
+                await asyncio.to_thread(
+                    self.client.delete,
+                    collection_name=name,
+                    points_selector=models.FilterSelector(filter=flt),
+                )
+            except Exception:
+                if await asyncio.to_thread(self.client.collection_exists, name):
+                    raise
+                self.other_chunk_collections.remove(name)
 
     def _ensure_tables_collection_sync(self) -> None:
         """Spreadsheet rows: payload only. They are never searched by vector;
@@ -889,13 +925,15 @@ class QdrantStore:
         if not chunks:
             return 0
         doc_meta = {k: v for k, v in (metadata or {}).items() if k not in _CHUNK_ONLY_KEYS}
-        await asyncio.to_thread(
-            self.client.delete,
-            collection_name=self.chunks_collection,
-            points_selector=models.FilterSelector(
-                filter=self._chunk_filter(workspace_id, [document_id])
-            ),
-        )
+        own_chunks = self._chunk_filter(workspace_id, [document_id])
+        async with self._evidence_lock(workspace_id):
+            await asyncio.to_thread(
+                self.client.delete,
+                collection_name=self.chunks_collection,
+                points_selector=models.FilterSelector(filter=own_chunks),
+            )
+            # The other spaces hold the previous version of this document.
+            await self._delete_from_other_spaces(own_chunks)
 
         from app.ai.gemini_client import gemini_client
 
@@ -1177,6 +1215,8 @@ class QdrantStore:
             if workspace_id in self._indexed_workspaces:
                 return True
             try:
+                if settings.ai_stack:
+                    await self._copy_from_other_spaces(workspace_id)
                 legacy = await asyncio.to_thread(
                     self._scroll_sync,
                     self.collection_name,
@@ -1230,6 +1270,116 @@ class QdrantStore:
                     index_err,
                 )
                 return False
+
+    def _chunk_counts_sync(self, collection: str, flt: Filter) -> Dict[str, int]:
+        """``document_id -> number of chunks`` in an evidence collection."""
+        counts: Dict[str, int] = {}
+        offset = None
+        while True:
+            batch, offset = self.client.scroll(
+                collection_name=collection,
+                scroll_filter=flt,
+                limit=500,
+                offset=offset,
+                with_payload=["original_document_id"],
+                with_vectors=False,
+            )
+            for p in batch:
+                doc = str((p.payload or {}).get("original_document_id") or "")
+                if doc:
+                    counts[doc] = counts.get(doc, 0) + 1
+            if offset is None:
+                return counts
+
+    async def _copy_from_other_spaces(self, workspace_id: str) -> None:
+        """After AI_STACK changes, bring a case's documents into this space.
+
+        Chunk ids, text, metadata and exact-term vectors are kept; only the
+        dense vector is made again, with the current model (billed to the case).
+        A document counts as missing while it has fewer embedded chunks here
+        than there, so an interrupted or failed copy is retried after a restart.
+        """
+        copied = 0
+        for source in list(self.other_chunk_collections):
+            if not await asyncio.to_thread(self.client.collection_exists, source):
+                self.other_chunk_collections.remove(source)
+                continue
+            theirs = await asyncio.to_thread(
+                self._chunk_counts_sync, source, self._chunk_filter(workspace_id)
+            )
+            if not theirs:
+                continue
+            ours = await asyncio.to_thread(
+                self._chunk_counts_sync,
+                self.chunks_collection,
+                self._chunk_filter(workspace_id, exclude_failed_embeddings=True),
+            )
+            for doc_id, count in theirs.items():
+                if ours.get(doc_id, 0) < count:
+                    copied += await self._copy_document(source, workspace_id, doc_id)
+        if copied:
+            self._bump_evidence_version(workspace_id)
+            logger.info(
+                "Copied {} document(s) into {} after a change of embedding model",
+                copied,
+                self.chunks_collection,
+            )
+
+    async def _copy_document(self, source: str, workspace_id: str, document_id: str) -> int:
+        """Re-embed one document of ``source`` into this space; 1 when copied."""
+        from app.ai.gemini_client import gemini_client
+
+        flt = self._chunk_filter(workspace_id, [document_id])
+
+        def _read(limit: int, vectors: Any) -> List[Any]:
+            points: List[Any] = []
+            offset = None
+            while True:
+                batch, offset = self.client.scroll(
+                    collection_name=source, scroll_filter=flt, limit=limit,
+                    offset=offset, with_payload=True, with_vectors=vectors,
+                )
+                points.extend(batch)
+                if offset is None or limit == 1:
+                    return points
+
+        chunks = await asyncio.to_thread(_read, 200, [SPARSE_VECTOR])
+        texts = [str((p.payload or {}).get("content") or " ") for p in chunks]
+        try:
+            dense: List[Optional[List[float]]] = list(await gemini_client.embed_texts(texts))
+        except Exception as embed_err:
+            # Keep the text: whole-document reads and exact terms still work.
+            logger.error(
+                "Embedding failed while copying document {}; it is excluded from "
+                "semantic search until the next restart: {}",
+                document_id,
+                embed_err,
+            )
+            dense = [None] * len(chunks)
+        points = []
+        for p, vector in zip(chunks, dense):
+            payload = dict(p.payload or {})
+            meta = dict(payload.get("metadata") or {})
+            meta.pop("embedding_failed", None)
+            if vector is None:
+                meta["embedding_failed"] = True
+            payload["metadata"] = meta
+            vectors: Dict[str, Any] = {DENSE_VECTOR: vector or [0.0] * self.vector_size}
+            sparse = p.vector.get(SPARSE_VECTOR) if isinstance(p.vector, dict) else None
+            if sparse is not None:
+                vectors[SPARSE_VECTOR] = sparse
+            points.append(PointStruct(id=p.id, vector=vectors, payload=payload))
+        async with self._evidence_lock(workspace_id):
+            # Deleted or re-read while we were embedding: do not bring it back.
+            if not await asyncio.to_thread(_read, 1, False):
+                return 0
+            for i in range(0, len(points), _UPSERT_BATCH):
+                await asyncio.to_thread(
+                    self.client.upsert,
+                    collection_name=self.chunks_collection,
+                    points=points[i : i + _UPSERT_BATCH],
+                )
+        return 1
 
     @staticmethod
     def _search_filter_all_chunks(workspace_id: str) -> Filter:
@@ -1321,13 +1471,18 @@ class QdrantStore:
             )
             # The evidence copy too — a deleted document must leave no chunks
             # anywhere, or it reappears in retrieval and panels.
-            await asyncio.to_thread(
-                self.client.delete,
-                collection_name=self.chunks_collection,
-                points_selector=models.FilterSelector(
-                    filter=self._chunk_filter(workspace_id, document_ids)
-                ),
-            )
+            async with self._evidence_lock(workspace_id):
+                # Other spaces first: a copy in progress checks its source.
+                await self._delete_from_other_spaces(
+                    self._chunk_filter(workspace_id, document_ids)
+                )
+                await asyncio.to_thread(
+                    self.client.delete,
+                    collection_name=self.chunks_collection,
+                    points_selector=models.FilterSelector(
+                        filter=self._chunk_filter(workspace_id, document_ids)
+                    ),
+                )
             # And the spreadsheet rows: a deleted workbook must not stay
             # computable.
             await asyncio.to_thread(
@@ -1391,17 +1546,20 @@ class QdrantStore:
             # evidence one the document chunks, the tables one the spreadsheet
             # rows, the trust one extracted facts and their passages. A
             # compliance purge that misses any leaves client data behind.
-            for collection in (
-                self.collection_name,
-                self.chunks_collection,
-                self.tables_collection,
-                self.trust_collection,
-            ):
-                await asyncio.to_thread(
-                    self.client.delete,
-                    collection_name=collection,
-                    points_selector=models.FilterSelector(filter=workspace_filter),
-                )
+            # Evidence built with another embedding model counts too.
+            async with self._evidence_lock(workspace_id):
+                await self._delete_from_other_spaces(workspace_filter)
+                for collection in (
+                    self.collection_name,
+                    self.chunks_collection,
+                    self.tables_collection,
+                    self.trust_collection,
+                ):
+                    await asyncio.to_thread(
+                        self.client.delete,
+                        collection_name=collection,
+                        points_selector=models.FilterSelector(filter=workspace_filter),
+                    )
             self._indexed_workspaces.discard(workspace_id)
             self._drop_table_cache(workspace_id)
             self._bump_evidence_version(workspace_id)

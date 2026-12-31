@@ -53,6 +53,8 @@ suite on its own to see what was skipped.
 | `test_llm_providers.py` | Request and response mapping of each provider adapter, against fake SDK clients |
 | `test_llm_router.py` | Routing, fallback, capability checks, cost and the facade contract; fails if a provider SDK is imported outside `app/llm/providers/` |
 | `test_model_selection.py` | Per-case model choice (`aiModel`): routing, overrides, pinned tasks |
+| `test_ai_stack.py` | The `AI_STACK` switch: each side complete and isolated; case copy and deletion across both evidence collections (in-memory Qdrant) |
+| `test_ocr_speech_providers.py` | The Google / AWS switch: Textract and Transcribe requests, billing, clean-up, no fallback; stubbed AWS clients |
 | `test_ocr.py` | Scanned-PDF OCR: native-photo path, render fallbacks, reading order, page notes, retries; fake Vision client |
 | `test_office_extraction.py` | `.xlsx` and `.pptx` evidence routed by `extension` and read, not misrouted to the DOCX parser |
 | `test_ontology_schema.py` | Ontology schema write-time invariants |

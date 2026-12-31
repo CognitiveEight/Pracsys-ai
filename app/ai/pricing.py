@@ -167,12 +167,18 @@ def price_for(model: str, input_tokens: int, output_tokens: int) -> Dict[str, fl
 # page in app/processing/file_handlers.py.
 # https://cloud.google.com/vision/pricing
 OCR_PRICE_PER_1K_UNITS: float = 1.50
+# Amazon Textract DetectDocumentText, per 1,000 pages, first million pages a
+# month, Mumbai. AWS public price list (AmazonTextract, ap-south-1), Nov 2026.
+OCR_PRICE_PER_1K_UNITS_AWS: float = 1.50
 
 # Speech-to-Text V2 (Chirp 3) recognition, per minute of audio. $0.016/min is the
 # base rate for BOTH real-time and batch (BatchRecognize); the cheaper Dynamic
 # Batch tier is a different API mode this service does not use.
 # https://cloud.google.com/speech-to-text/pricing
 STT_PRICE_PER_MINUTE: float = 0.016
+# Amazon Transcribe standard batch, per minute ($0.0001 a second), Mumbai.
+# AWS public price list (transcribe, ap-south-1), Nov 2026.
+STT_PRICE_PER_MINUTE_AWS: float = 0.006
 
 # Vertex AI Search, Standard Edition, per 1,000 queries.
 # https://cloud.google.com/generative-ai-app-builder/pricing
@@ -197,14 +203,30 @@ def _grounding_rate_default() -> float:
     """Default grounding rate for the active model generation.
 
     Gemini 3 grounding is materially cheaper than Gemini 2.5's, so pricing it
-    with one flat constant would over-report by 2.5x the moment ``gemini_model``
-    is switched to a Gemini 3 model. Prefix-matched in the same spirit as
+    with one flat constant would over-report by 2.5x the moment the grounding
+    model is a Gemini 3 model. Prefix-matched in the same spirit as
     :func:`_rates_for`.
     """
-    model = getattr(settings, "gemini_model", "") or ""
+    from app.llm.config import RoutingConfigError, load_routing
+
+    try:
+        chain = load_routing().grounding
+    except RoutingConfigError:
+        chain = []
+    model = chain[0].model if chain else ""
     if model.startswith("gemini-3"):
         return GROUNDING_PRICE_PER_1K_REQUESTS_GEMINI_3
     return GROUNDING_PRICE_PER_1K_REQUESTS
+
+
+def _ocr_rate_default() -> float:
+    aws = getattr(settings, "ocr_provider", "google") == "aws"
+    return OCR_PRICE_PER_1K_UNITS_AWS if aws else OCR_PRICE_PER_1K_UNITS
+
+
+def _stt_rate_default() -> float:
+    aws = getattr(settings, "speech_provider", "google") == "aws"
+    return STT_PRICE_PER_MINUTE_AWS if aws else STT_PRICE_PER_MINUTE
 
 
 def _service_rate(setting_name: str, default: float) -> float:
@@ -255,13 +277,13 @@ def service_price_for(
 
     ocr_price = round(
         ocr_units / _PER_THOUSAND * _service_rate(
-            "ocr_price_per_1k_units", OCR_PRICE_PER_1K_UNITS
+            "ocr_price_per_1k_units", _ocr_rate_default()
         ),
         6,
     )
     stt_price = round(
         stt_seconds / 60.0 * _service_rate(
-            "stt_price_per_minute", STT_PRICE_PER_MINUTE
+            "stt_price_per_minute", _stt_rate_default()
         ),
         6,
     )

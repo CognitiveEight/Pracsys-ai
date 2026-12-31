@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.config import settings
 
@@ -133,17 +133,30 @@ def load_routing() -> Routing:
     if grounding_raw:
         grounding = _profile_list(grounding_raw, "LLM_GROUNDING_PROFILES")
     else:
-        # Profiles that can search: direct Gemini, or Gemini behind gate0.
+        # Profiles that can search: direct Gemini, or a gate0 model whose
+        # "grounding" option (default: Gemini family) says so.
         grounding = [
             p for p in default + fallbacks
-            if p.provider == "gemini" or (p.provider == "gate0" and "gemini" in p.model.lower())
+            if p.provider == "gemini"
+            or (
+                p.provider == "gate0"
+                and model_options(p.model).get("grounding", model_family(p.model) == "gemini")
+            )
         ]
-        if not grounding and not getattr(settings, "gate0_enforce", False):
+        if not grounding and not default_spec and not getattr(settings, "gate0_enforce", False):
             grounding = [Profile("gemini", settings.gemini_model)]
-        # Under GATE0_ENFORCE with no Gemini-backed gate0 profile, grounding is
-        # simply unavailable (generate_grounded degrades to ("", [])) rather
-        # than reaching Google directly.
+        # A configured default that cannot search leaves grounding unavailable
+        # (generate_grounded degrades to ("", [])) rather than silently
+        # calling Gemini.
     return Routing(default, routes, fallbacks, grounding)
+
+
+def default_model() -> str:
+    """Model assumed when a usage record names none: the LLM_DEFAULT head."""
+    try:
+        return load_routing().default[0].model
+    except RoutingConfigError:
+        return settings.gemini_model
 
 
 @lru_cache(maxsize=1)
@@ -202,6 +215,38 @@ def model_options(model: str) -> Dict[str, Any]:
         return dict(table[model] or {})
     best = max((k for k in table if model.startswith(k)), key=len, default="")
     return dict(table.get(best) or {}) if best else {}
+
+
+JSON_MODE_STYLES = ("response_format", "prompt")
+
+
+def validate_model_options() -> List[Tuple[str, str]]:
+    """(model, problem) for every invalid LLM_MODEL_OPTIONS value."""
+
+    def positive_int(v: Any) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+    checks = {
+        "send_temperature": (lambda v: isinstance(v, bool), "true or false"),
+        "min_output_tokens": (positive_int, "a positive whole number"),
+        "embed_batch_size": (positive_int, "a positive whole number"),
+        "embed_concurrency": (positive_int, "a positive whole number"),
+        "json_mode_style": (
+            lambda v: isinstance(v, str) and v in JSON_MODE_STYLES,
+            " or ".join(JSON_MODE_STYLES),
+        ),
+    }
+    out: List[Tuple[str, str]] = []
+    for model, opts in model_options_table().items():
+        if not isinstance(opts, dict):
+            out.append((str(model), "LLM_MODEL_OPTIONS entry must be an object"))
+            continue
+        out.extend(
+            (str(model), f"LLM_MODEL_OPTIONS {key} must be {expected}")
+            for key, (valid, expected) in checks.items()
+            if key in opts and not valid(opts[key])
+        )
+    return out
 
 
 def model_family(model: str) -> str:

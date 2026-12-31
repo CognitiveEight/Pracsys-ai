@@ -468,3 +468,102 @@ def test_requests_never_carry_a_key_litellm_rejects():
     # The case is still attributed, under a key gate0 accepts and the reconcile tag.
     assert params["extra_body"]["metadata"]["case_id"] == "ws-9"
     assert "workspace_id:ws-9" in params["extra_body"]["metadata"]["tags"]
+
+
+# -- per-model options (SIM-312) ----------------------------------------------------
+
+_CLAUDE = {"family": "anthropic", "thinking": True, "send_temperature": False,
+           "min_output_tokens": 8192, "json_mode_style": "prompt"}
+
+
+def _built(opts, model="some-claude", **request):
+    settings.llm_model_options = json.dumps({model: opts})
+    clear_caches()
+    return Gate0Provider().build_params(LLMRequest.from_prompt("q", **request), model)
+
+
+def test_current_claude_options_in_json_mode():
+    params = _built(_CLAUDE, json_mode=True, max_tokens=120)
+    assert "temperature" not in params and "response_format" not in params
+    assert params["max_tokens"] == 8192 and params["reasoning_effort"] == "low"
+    assert "JSON" in params["messages"][0]["content"]
+
+
+def test_current_claude_options_in_text_mode():
+    params = _built(_CLAUDE, max_tokens=120)
+    assert "temperature" not in params and params["max_tokens"] == 8192
+    # The configured floor counts, not the family's own 8192.
+    assert _built({**_CLAUDE, "min_output_tokens": 9000}, max_tokens=120)["max_tokens"] == 9000
+
+
+def test_prompt_json_style_keeps_the_schema():
+    schema = {"type": "object", "properties": {"score": {"type": "integer"}}}
+    params = _built(_CLAUDE, json_mode=True, json_schema=schema)
+    assert "response_format" not in params
+    assert json.dumps(schema) in params["messages"][0]["content"]
+
+
+def test_output_floor_never_exceeds_the_ceiling():
+    assert _built({**_CLAUDE, "max_output_tokens": 4000}, max_tokens=120)["max_tokens"] == 4000
+
+
+def test_temperature_and_floor_work_without_a_family():
+    params = _built({"send_temperature": False, "min_output_tokens": 500}, model="qwen", max_tokens=120)
+    assert "temperature" not in params and params["max_tokens"] == 500
+
+
+def test_claude_web_search_citations_become_sources():
+    cite = {"type": "web_search_result_location", "url": "https://indiankanoon.example/doc/2",
+            "title": "Judgment 2", "supported_text": "The deposit is refundable"}
+    message = NS(content="The deposit is refundable.", annotations=None,
+                 provider_specific_fields={"citations": [[cite], [cite, {"url": ""}], None]})
+    response = NS(choices=[NS(message=message)])
+    assert Gate0Provider._sources(response) == [
+        {"title": "Judgment 2", "url": "https://indiankanoon.example/doc/2",
+         "supports": ["The deposit is refundable"]}]
+
+
+def test_requests_without_new_options_are_unchanged():
+    """Exact requests of the code before the new options existed."""
+    settings.gate0_tag_requests = False
+    settings.llm_model_options = json.dumps({
+        "claude-old": {"family": "anthropic", "thinking": True, "max_output_tokens": 20000},
+        "qwen3-32b": {"max_output_tokens": 8000},
+    })
+    clear_caches()
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    system = {"role": "system", "content": "Respond with ONLY one valid JSON value \u2014 no markdown "
+                                           "fences, no prose before or after it."}
+    user = {"role": "user", "content": "q"}
+    formats = {
+        "text": {},
+        "json": {"response_format": {"type": "json_object"}},
+        "schema": {"response_format": {
+            "type": "json_schema", "json_schema": {"name": "response", "schema": schema}}},
+    }
+    requests = {"text": {}, "json": {"json_mode": True},
+                "schema": {"json_mode": True, "json_schema": schema}}
+    warm = {"max_tokens": 1000, "temperature": 0.7}
+    gemini = {
+        "max_tokens": 16000, "temperature": 0.7, "reasoning_effort": "low",
+        "extra_body": {"safety_settings": [
+            {"category": f"HARM_CATEGORY_{c}", "threshold": "BLOCK_NONE"}
+            for c in ("HARASSMENT", "HATE_SPEECH", "SEXUALLY_EXPLICIT", "DANGEROUS_CONTENT")]},
+    }
+    # model -> (text request, JSON request)
+    before = {
+        "gemini-3.8-flash": (gemini, gemini),
+        "gpt-4o": (warm, warm),
+        "o3-mini": ({"max_tokens": 1000, "reasoning_effort": "low"},) * 2,
+        "qwen3-32b": (warm, warm),
+        "claude-old": ({"max_tokens": 8192, "reasoning_effort": "low"}, warm),
+    }
+    for model, (text, as_json) in before.items():
+        for mode, kwargs in requests.items():
+            expected = {
+                "model": model,
+                "messages": [user] if mode == "text" else [system, user],
+                **(text if mode == "text" else as_json),
+                **formats[mode],
+            }
+            assert _params(model, max_tokens=1000, **kwargs) == expected, (model, mode)

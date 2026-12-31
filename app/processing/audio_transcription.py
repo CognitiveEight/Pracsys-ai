@@ -1,8 +1,9 @@
 """
 Audio transcription with speaker diarization.
 
-Wraps Google Cloud Speech-to-Text V2 (Chirp 3) for transcription + native
-speaker diarization, with Gemini-based content re-diarization as a refinement
+``SPEECH_PROVIDER`` picks the engine: Google Cloud Speech-to-Text V2 (Chirp 3,
+the default) or Amazon Transcribe (``app/processing/speech_transcribe.py``).
+Either gives words with times and native speaker tags; the rest is shared, with Gemini-based content re-diarization as a refinement
 step. Returns a single formatted transcript suitable for the
 `document_feature_response` `transcript` field — e.g.::
 
@@ -34,7 +35,7 @@ import warnings
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from loguru import logger
 
@@ -604,7 +605,7 @@ def _enforce_duration_cap(duration_seconds: Optional[float]) -> None:
 
 @dataclass
 class AudioWindow:
-    """One BatchRecognize job's slice of a long recording, in seconds.
+    """One recognition job's slice of a long recording, in seconds.
 
     ``start_time``/``end_time`` is the audio sent to the recognizer, which
     overlaps the neighbouring windows; ``keep_start``/``keep_end`` is the
@@ -623,6 +624,7 @@ def _plan_batch_windows(
     *,
     window_seconds: float,
     overlap_seconds: float,
+    max_file_seconds: float = BATCH_MAX_FILE_SECONDS,
 ) -> list[AudioWindow]:
     """Cut ``[0, duration]`` into windows no longer than ``window_seconds``.
 
@@ -630,7 +632,7 @@ def _plan_batch_windows(
     so a sentence is rarely split; with no pause there it is a hard cut, and
     the overlap still lets both sides see the words around it.
     """
-    window_seconds = min(float(window_seconds), float(BATCH_MAX_FILE_SECONDS))
+    window_seconds = min(float(window_seconds), float(max_file_seconds))
     overlap_seconds = max(0.0, float(overlap_seconds))
     core_max = window_seconds - 2 * overlap_seconds
     if core_max < 60.0:
@@ -1385,7 +1387,49 @@ def _recognize_long_audio_windowed(
     transcription: a transcript silently missing twenty minutes is worse
     than an explicit failure the lawyer can retry with Reload.
     """
-    window_seconds = float(getattr(settings, "audio_batch_window_seconds", 1140.0))
+
+    def _recognize_clip(clip_path: str, time_offset: float, label: str) -> TranscriptResult:
+        res = _batch_recognize_wav(
+            client, recognizer, config, clip_path, project_id, gcs_bucket,
+            time_offset=time_offset, label=label,
+        )
+        if res is not None and res.words:
+            return res
+        _raise_if_cancelled()
+        return _recognize_chunked_with_chirp3_v2(
+            client,
+            recognizer,
+            config,
+            PreparedAudio(
+                path=clip_path,
+                sample_rate_hertz=_WINDOW_SAMPLE_RATE,
+                channel_count=1,
+            ),
+            reason=f"BatchRecognize returned nothing for {label}",
+            time_offset=time_offset,
+        )
+
+    return _transcribe_in_windows(
+        source_path,
+        duration_seconds,
+        _recognize_clip,
+        window_seconds=float(getattr(settings, "audio_batch_window_seconds", 1140.0)),
+        min_speakers=min_speakers,
+    )
+
+
+def _transcribe_in_windows(
+    source_path: str,
+    duration_seconds: float,
+    recognize_clip: Callable[[str, float, str], TranscriptResult],
+    *,
+    window_seconds: float,
+    min_speakers: int,
+    max_file_seconds: float = BATCH_MAX_FILE_SECONDS,
+) -> TranscriptResult:
+    """Cut a recording into overlapping windows, run ``recognize_clip(path,
+    time_offset, label)`` on each in parallel and stitch the results. Any
+    window that raises fails the whole transcription."""
     overlap_seconds = float(getattr(settings, "audio_window_overlap_seconds", 15.0))
     concurrency = max(1, int(getattr(settings, "audio_batch_concurrency", 4)))
 
@@ -1395,15 +1439,16 @@ def _recognize_long_audio_windowed(
         split_points,
         window_seconds=window_seconds,
         overlap_seconds=overlap_seconds,
+        max_file_seconds=max_file_seconds,
     )
     total = len(windows)
     logger.info(
-        "Audio: {:.0f}s recording exceeds the {}s BatchRecognize limit; "
+        "Audio: {:.0f}s recording is longer than one {:.0f}s job; "
         "transcribing in {} windows (concurrency {})",
-        duration_seconds, BATCH_MAX_FILE_SECONDS, total, concurrency,
+        duration_seconds, window_seconds, total, concurrency,
     )
 
-    work_dir = tempfile.mkdtemp(prefix="chirp_windows_")
+    work_dir = tempfile.mkdtemp(prefix="audio_windows_")
 
     def _transcribe_window(index: int, window: AudioWindow) -> TranscriptResult:
         _raise_if_cancelled()
@@ -1411,25 +1456,7 @@ def _recognize_long_audio_windowed(
         clip_path = os.path.join(work_dir, f"window_{index:04d}.wav")
         _extract_wav_clip(source_path, clip_path, window.start_time, window.end_time)
         try:
-            res = _batch_recognize_wav(
-                client, recognizer, config, clip_path, project_id, gcs_bucket,
-                time_offset=window.start_time, label=label,
-            )
-            if res is not None and res.words:
-                return res
-            _raise_if_cancelled()
-            return _recognize_chunked_with_chirp3_v2(
-                client,
-                recognizer,
-                config,
-                PreparedAudio(
-                    path=clip_path,
-                    sample_rate_hertz=_WINDOW_SAMPLE_RATE,
-                    channel_count=1,
-                ),
-                reason=f"BatchRecognize returned nothing for {label}",
-                time_offset=window.start_time,
-            )
+            return recognize_clip(clip_path, window.start_time, label)
         finally:
             try:
                 os.remove(clip_path)
@@ -1765,6 +1792,78 @@ def _transcribe_offline_with_diarization(
             transcript_result.raw_transcript = rebuilt
     transcript_result.max_speakers_used = used_max
     return transcript_result
+
+
+def _transcribe_with_aws(
+    audio_file: str,
+    language_codes: list[str],
+    min_speakers: int,
+    max_speakers: int,
+    duration_seconds: Optional[float] = None,
+) -> TranscriptResult:
+    """The Amazon Transcribe counterpart of ``_transcribe_offline_with_diarization``.
+
+    Transcribe has no minimum speaker count and no chunked fallback: a failed
+    job fails the transcription, which the lawyer can retry with Reload.
+    """
+    from app.processing.speech_transcribe import (
+        MAX_FILE_SECONDS,
+        transcribe_clip,
+        unavailable_reason,
+    )
+
+    reason = unavailable_reason()
+    if reason:
+        raise RuntimeError(reason)
+    if duration_seconds is None:
+        duration_seconds = _probe_duration_seconds(audio_file)
+    _enforce_duration_cap(duration_seconds)
+
+    def _recognize_clip(clip_path: str, time_offset: float, label: str) -> TranscriptResult:
+        _raise_if_cancelled()
+        clip = transcribe_clip(
+            clip_path,
+            languages=language_codes,
+            max_speakers=max_speakers,
+            duration_seconds=_wav_duration_seconds(clip_path),
+            time_offset=time_offset,
+            check_cancelled=_raise_if_cancelled,
+        )
+        logger.info("Audio: Amazon Transcribe finished {} ({} words)", label, len(clip.words))
+        return TranscriptResult(
+            raw_transcript=clip.text,
+            detected_languages=clip.languages,
+            words=[RecognizedWord(w.speaker, w.text, w.start, w.end) for w in clip.words],
+        )
+
+    window_seconds = float(settings.transcribe_window_seconds)
+    prepared: Optional[PreparedAudio] = None
+    try:
+        if duration_seconds is None:
+            # No ffprobe: the normalised WAV gives the exact duration.
+            prepared = _prepare_audio_for_recognition(audio_file)
+            duration_seconds = _wav_duration_seconds(prepared.path)
+            _enforce_duration_cap(duration_seconds)
+        if duration_seconds > window_seconds:
+            result = _transcribe_in_windows(
+                audio_file, duration_seconds, _recognize_clip,
+                window_seconds=window_seconds, min_speakers=min_speakers,
+                max_file_seconds=MAX_FILE_SECONDS,
+            )
+        else:
+            prepared = prepared or _prepare_audio_for_recognition(audio_file)
+            result = _recognize_clip(prepared.path, 0.0, "recording")
+    finally:
+        if prepared and prepared.cleanup_path and os.path.exists(prepared.cleanup_path):
+            try:
+                os.remove(prepared.cleanup_path)
+            except OSError:
+                pass
+    if result.words:
+        result.timed_turns = _build_timed_turns(result.words)
+        result.raw_transcript = _render_text_from_words(result.words) or result.raw_transcript
+    result.max_speakers_used = max_speakers
+    return result
 
 
 # ── Speaker segments + diarization correction ────────────────────────────────
@@ -3564,7 +3663,8 @@ def _sync_transcribe(
     if not os.path.exists(file_path):
         return AudioTranscriptionResult(success=False, error="file_not_found")
 
-    if not _SPEECH_AVAILABLE:
+    use_aws = settings.speech_provider == "aws"
+    if not use_aws and not _SPEECH_AVAILABLE:
         return AudioTranscriptionResult(
             success=False,
             error=f"google-cloud-speech not installed: {_SPEECH_IMPORT_ERROR}",
@@ -3576,16 +3676,25 @@ def _sync_transcribe(
         if duration_seconds is not None:
             logger.info("Audio: duration {:.0f}s", duration_seconds)
 
-        transcript_result = _transcribe_offline_with_diarization(
-            audio_file=file_path,
-            project_id=None,
-            language_codes=languages,
-            min_speakers=min_speakers,
-            max_speakers=max_speakers,
-            chirp_region=chirp_region,
-            enable_denoiser=enable_denoiser,
-            duration_seconds=duration_seconds,
-        )
+        if use_aws:
+            transcript_result = _transcribe_with_aws(
+                audio_file=file_path,
+                language_codes=languages,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                duration_seconds=duration_seconds,
+            )
+        else:
+            transcript_result = _transcribe_offline_with_diarization(
+                audio_file=file_path,
+                project_id=None,
+                language_codes=languages,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                chirp_region=chirp_region,
+                enable_denoiser=enable_denoiser,
+                duration_seconds=duration_seconds,
+            )
     except TranscriptionCancelled:
         logger.warning("Audio: transcription cancelled before recognition finished")
         return AudioTranscriptionResult(

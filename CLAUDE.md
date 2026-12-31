@@ -146,9 +146,16 @@ apply.
   through `_delete_from_other_spaces`, so a document never survives, or comes
   back in an old version, on the side not in use. After a switch
   `_copy_from_other_spaces` re-embeds a case on first use.
-- Draft files stay on Google Cloud Storage under both.
+- **Word files follow the switch too** (`STORAGE_PROVIDER`, set by the stack).
+  `app/storage/object_store.py` alone chooses between Google and S3; never call
+  `app/storage/gcs.py` or an S3 client for a draft or template file. On AWS
+  everything is in the one bucket, `AWS_AUDIO_BUCKET`. The purge clears both
+  clouds while both buckets are configured. A stored address on the cloud not
+  in use is skipped and rebuilt, never read as "file missing", which would
+  delete the template. The backend accepts S3 links only as
+  `https://<bucket>.s3.<region>.amazonaws.com/drafts/<workspaceId>/<uuid>.docx`.
 
-Offline coverage: `tests/test_ai_stack.py`.
+Offline coverage: `tests/test_ai_stack.py`, `tests/test_object_store.py`.
 
 ### OCR and speech run on Google or AWS
 
@@ -163,7 +170,8 @@ shared, so fix those once, in `ocr.py` / `audio_transcription.py`.
 - Blocking AWS clients come from `app/llm/providers/aws.sync_client`, on the
   standard AWS credential chain. A Bedrock API key does not work for them.
 - Transcribe needs `AWS_AUDIO_BUCKET`. Every clip, transcript file and job
-  record is deleted after the job; the bucket also needs a 1-day expiry rule.
+  record is deleted after the job; the bucket also needs a 1-day expiry rule on
+  `transcribe_audio_temp/` only, because Word files may share the bucket.
 - Rates and gate0 meter labels follow the provider (`pricing.py`,
   `gate0_meter.py`).
 

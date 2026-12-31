@@ -92,6 +92,13 @@ def sync_client(service: str, *, read_timeout: float) -> Any:
                     connect_timeout=10,
                     read_timeout=read_timeout,
                     retries={"mode": "standard", "max_attempts": 6},
+                    # S3 links as https://<bucket>.s3.<region>.amazonaws.com/…,
+                    # the only form the backend accepts (SIM-316).
+                    signature_version="s3v4" if service == "s3" else None,
+                    s3={
+                        "addressing_style": "virtual",
+                        "us_east_1_regional_endpoint": "regional",
+                    },
                 ),
             )
         return _sync_clients[key]

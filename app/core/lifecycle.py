@@ -12,6 +12,7 @@ from app.utils.redact import safe_url
 from app.ai.gemini_client import gemini_client
 from app.core.config import settings
 from app.llm.stack import service_problems as stack_problems
+from app.storage.object_store import problems as storage_problems
 from app.processing.document_processor import document_processor
 from app.socket.auth import SCHEME_LEGACY, SCHEME_V1
 from app.socket.auth import self_check as socket_auth_self_check
@@ -207,7 +208,7 @@ class ApplicationLifecycle:
                 "AI_SIGNATURE_ALLOW_LEGACY window is open. Return to 'v1'."
             )
 
-        problems = stack_problems()
+        problems = stack_problems() + storage_problems()
         if problems:
             raise ConfigurationError("; ".join(problems))
         logger.info("AI stack: {}", settings.ai_stack or "not set (individual settings)")

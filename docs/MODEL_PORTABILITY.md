@@ -12,8 +12,8 @@ exactly as before.
 
 ## One switch: `AI_STACK`
 
-`AI_STACK=google` or `AI_STACK=aws` selects models, embeddings, OCR and speech
-together from `app/ai_stacks/<name>.env`, over any other setting, and refuses
+`AI_STACK=google` or `AI_STACK=aws` selects models, embeddings, OCR, speech
+and Word file storage together from `app/ai_stacks/<name>.env`, over any other setting, and refuses
 the other side. To use different models on a side, edit that file. Leave
 `AI_STACK` unset to set everything by hand as described below.
 

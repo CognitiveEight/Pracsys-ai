@@ -31,7 +31,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.storage import gcs  # noqa: E402
-from app.storage.draft_files import LEGACY_DRAFT_PREFIX, draft_bucket  # noqa: E402
+from app.core.config import settings  # noqa: E402
+from app.storage.draft_files import LEGACY_DRAFT_PREFIX  # noqa: E402
 
 LEGACY_NAME = re.compile(
     rf"^{LEGACY_DRAFT_PREFIX}/[^/]+/[0-9a-f]{{32}}-[^/]*\.docx$"
@@ -55,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    bucket = args.bucket or draft_bucket()
+    bucket = args.bucket or settings.gcs_docx_bucket_name
     if not bucket:
         print("No bucket: set GCS_DOCX_BUCKET_NAME or pass --bucket.")
         return 2

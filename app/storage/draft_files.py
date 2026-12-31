@@ -26,7 +26,7 @@ from typing import Optional
 from loguru import logger
 
 from app.core.config import settings
-from app.storage import gcs as _gcs
+from app.storage import object_store
 
 DRAFT_PREFIX = "drafts"
 # The pre-SIM-211 layout. Never written again; only the cleanup script reads it.
@@ -42,7 +42,7 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 def draft_bucket() -> Optional[str]:
     """The bucket that holds draft files, or None when drafting export is off."""
-    return getattr(settings, "gcs_docx_bucket_name", None) or None
+    return object_store.bucket()
 
 
 def workspace_prefix(workspace_id: str) -> str:
@@ -67,16 +67,13 @@ def link_expiry(now: Optional[_dt.datetime] = None) -> _dt.datetime:
 def upload_draft_docx(workspace_id: str, data: bytes) -> str:
     """Upload one draft file and return its short-lived signed link.
 
-    Blocking (GCS client); call through ``asyncio.to_thread``. Raises when the
+    Blocking (storage client); call through ``asyncio.to_thread``. Raises when the
     bucket is not configured or the workspace id is missing, so a draft is
     never written somewhere the purge cannot reach.
     """
-    bucket = draft_bucket()
-    if not bucket:
-        raise RuntimeError("GCS_DOCX_BUCKET_NAME is not configured")
     blob_name = draft_blob_name(workspace_id)
-    _gcs.upload_bytes(bucket, blob_name, data, DOCX_MIME)
-    return _gcs.generate_signed_url(bucket, blob_name, expires_at=link_expiry())
+    object_store.upload(blob_name, data, DOCX_MIME)
+    return object_store.signed_link(blob_name, link_expiry())
 
 
 def delete_workspace_draft_files(workspace_id: str) -> int:
@@ -86,13 +83,9 @@ def delete_workspace_draft_files(workspace_id: str) -> int:
     so the purge retries and escalates instead of reporting success over files
     that still exist. With no bucket configured there is nothing to delete.
     """
-    bucket = draft_bucket()
-    if not bucket:
+    if not object_store.clouds_to_clear():
         return 0
-    prefix = workspace_prefix(workspace_id)
-    names = _gcs.list_blob_names(bucket, prefix)
-    for name in names:
-        _gcs.delete_blob_strict(bucket, name)
-    if names:
-        logger.info("Deleted {} draft file(s) for workspace {}", len(names), workspace_id)
-    return len(names)
+    deleted = object_store.delete_prefix(workspace_prefix(workspace_id))
+    if deleted:
+        logger.info("Deleted {} draft file(s) for workspace {}", deleted, workspace_id)
+    return deleted

@@ -32,7 +32,7 @@ _SWITCHED = {
     "GATE0_ENFORCE", "LLM_DEFAULT", "LLM_FALLBACKS", "LLM_ROUTES", "LLM_GROUNDING_PROFILES",
     "LLM_SELECTABLE_MODELS", "LLM_MODEL_OPTIONS", "LLM_PRICING_OVERRIDES",
     "EMBEDDING_PROVIDER", "EMBEDDING_MODEL", "EMBEDDING_DIMENSIONS",
-    "OCR_PROVIDER", "SPEECH_PROVIDER",
+    "OCR_PROVIDER", "SPEECH_PROVIDER", "STORAGE_PROVIDER",
 }
 
 
@@ -50,6 +50,8 @@ def use_stack(monkeypatch):
         monkeypatch.setattr(settings, "google_api_key", "test-google-key")
         monkeypatch.setattr(settings, "gate0_base_url", "http://gate0.invalid/v1")
         monkeypatch.setattr(settings, "gate0_api_key", "test-gate0-key")
+        monkeypatch.setattr(settings, "aws_region", "ap-south-1")
+        monkeypatch.setattr(settings, "aws_audio_bucket", "fictional-files")
         clear_caches()
         return loaded
 
@@ -218,14 +220,14 @@ async def test_gemini_embeddings_are_never_called_on_aws(use_stack, monkeypatch)
         await client.router.embed(["text"], "document")
 
 
-def test_mixed_ocr_or_speech_stops_startup(use_stack, monkeypatch):
+def test_mixed_services_stop_startup(use_stack, monkeypatch):
     use_stack("aws")
     monkeypatch.setattr(settings, "socket_url", "http://backend.invalid")
     monkeypatch.setattr(settings, "socket_secret_key", "x")
     monkeypatch.setattr(settings, "socket_auth_scheme", "v1")
     lifecycle = ApplicationLifecycle()
     lifecycle._validate_config()
-    for name in ("ocr_provider", "speech_provider"):
+    for name in ("ocr_provider", "speech_provider", "storage_provider"):
         with monkeypatch.context() as patch:
             patch.setattr(settings, name, "google")
             problem = f"AI_STACK=aws but {name.upper()}=google"

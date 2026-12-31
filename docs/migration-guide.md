@@ -41,6 +41,7 @@ the variable **names** come from `env.example`.
 | Other model providers | Optional | `LLM_DEFAULT`, `LLM_ROUTES`, `LLM_FALLBACKS`, `OPENAI_*`, `AZURE_*`, `BEDROCK_*`, `SAGEMAKER_ENDPOINTS`, `OPENAI_COMPAT_PROFILES` … | Changing the **embedding** provider, model or dimension means a new collection (section 4) |
 | Gate0 (governance and spend) | Optional; mandatory where `GATE0_ENFORCE` is set | `GATE0_BASE_URL`, `GATE0_API_KEY`, `GATE0_ENFORCE`, `GATE0_*` | |
 | GCP Vision (OCR) | Needed for scanned PDFs and images | `GOOGLE_APPLICATION_CREDENTIALS` | Service-account file, mounted read-only |
+| AWS Textract / Transcribe + S3 | Only with `OCR_PROVIDER=aws` / `SPEECH_PROVIDER=aws` | `AWS_REGION`, `AWS_AUDIO_BUCKET`, AWS credential chain | 1-day expiry rule on `transcribe_audio_temp/` |
 | GCP Speech-to-Text (Chirp 3) + GCS | Needed for audio evidence | `SPEECH_GOOGLE_APPLICATION_CREDENTIALS`, `GCS_BUCKET_NAME`, `CHIRP_REGION`, `AUDIO_*` | Without GCS, transcription works but speaker tags may be missing |
 | GCS for DOCX export | For analysis DOCX export | `GCS_DOCX_BUCKET_NAME` | |
 | Vertex AI Search | Optional, fallback for laws and case law | `GCP_PROJECT_ID`, `VERTEX_SEARCH_*` | |

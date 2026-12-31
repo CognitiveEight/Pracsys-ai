@@ -18,7 +18,6 @@ class ChatAgent(BaseAgent):
     def __init__(self):
         config = AgentConfig(
             name="chat_agent",
-            model="gpt-4",
             temperature=0.7,
             max_tokens=12000,
             system_prompt="""You are a helpful AI assistant for a legal workspace management system.

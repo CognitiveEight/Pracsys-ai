@@ -143,11 +143,10 @@ Expected: the old collection is gone from the collection list.
 - **B, retrieval worse after the switch:** redeploy the old embedding
   settings. The service reads the old collection again, as long as you have
   not deleted it yet. Do not delete in B5 until you are sure.
-- **B, a case was deleted during the window:** a purge deletes only from the
-  collections the running configuration names. If a case was purged while the
-  other collection existed, its passages are still there. Delete the old
-  collection (B5), or delete that workspace's points from it by
-  `workspace_id`.
+- **B, a case was deleted during the window:** a purge reaches every
+  `<name>_evidence_v1*` collection that existed when the service started. If
+  the new collection was created after that, restart the service, then check
+  both collections for that `workspace_id` and delete what is left.
 
 ### Known gaps
 

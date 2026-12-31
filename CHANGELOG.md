@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SIM-312: one switch, Google or AWS.** `AI_STACK=google` (Gemini, Vision,
+  Speech-to-Text) or `AI_STACK=aws` (Claude and Amazon Nova embeddings through gate0, Textract,
+  Transcribe) selects the whole AI side; the values are in
+  `app/ai_stacks/<name>.env` and win over `.env`. The other side is refused at
+  startup and on every call, Vertex AI Search included. Unset: no change.
+  After a switch each case is re-embedded on first use (billed), and deletions
+  and purges reach the evidence collections of both sides.
+- **SIM-312: current Claude models work through gate0.** New
+  `LLM_MODEL_OPTIONS` keys `send_temperature`, `min_output_tokens`,
+  `json_mode_style`, `embed_batch_size` and `embed_concurrency`; Claude's web-search sources are
+  read. A non-Gemini `LLM_DEFAULT` no longer falls back to direct Gemini for
+  web search.
+- **SIM-312: Google or AWS for OCR and speech.** `OCR_PROVIDER` and `SPEECH_PROVIDER`
+  (`google`, the default, or `aws`) choose who reads scans and transcribes
+  audio: Google Vision or Amazon Textract, Google Chirp 3 or Amazon Transcribe.
+  Nothing changes until one is set. There is no fallback between clouds. AWS
+  needs `AWS_REGION`, normal AWS credentials (not a Bedrock API key) and, for
+  audio, a private S3 bucket (`AWS_AUDIO_BUCKET`). No payload changes.
+
 ### Fixed
 
 - **SIM-237: advocate questions, end to end (scenario matrix).** `tests/test_advocate_scenarios.py` drives whole turns for every route (incompatible template then "a"; chamber of one or several; case list with and without a junior; a second draft in the session; view collaborator; a three-letter name; a profile with only a name; a picked advocate removed from the chamber; no advocates; translation). It found and this fixes: (1) the kickoff message still listed the model's own advocate questions ("Advocate Enrolment Number", "Counsel Contact Details") after they were dropped, because the blank / "(a)" path kept the model's prose: the question list is now rebuilt in code, and an empty list removes the section; (2) with a case list, "Additional Advocates on Record" / co-counsel questions were still asked: any advocate question is dropped when the case list or the chamber question covers it; (3) a bare "yes" to the chamber question counted as "draft now" and closed it (with several advocates it is now asked again); (4) "proceed" while the question was open re-asked the other questions instead of drafting.

@@ -53,7 +53,8 @@ poorly read document can be reloaded. See the lawyer app page linked in
 3. The text is extracted by type:
    - **PDF with a text layer**: read directly, with `--- Page N ---` markers
      and repeated headers and footers removed.
-   - **Scanned PDF**: each page is OCR'd (Google Vision), 4 pages at a time.
+   - **Scanned PDF**: each page is OCR'd (Google Vision, or Amazon
+     Textract with `OCR_PROVIDER=aws`), 4 pages at a time.
      The scan's own photo is used when the page is provably just one plain
      JPEG; otherwise the page is rendered at 200 DPI. Reading order is rebuilt
      from word positions on single-column pages. Unreadable or low-confidence

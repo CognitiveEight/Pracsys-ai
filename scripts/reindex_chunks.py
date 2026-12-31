@@ -17,9 +17,11 @@ Each embedding space (EMBEDDING_PROVIDER + EMBEDDING_MODEL + EMBEDDING_DIMENSION
 has its own evidence collection. ``--from-collection`` copies every chunk of an
 existing evidence collection into the configured one, keeping its id, text,
 metadata and exact-term vector, and re-embedding only the dense vector. Run it
-with the NEW settings, before the new settings serve traffic. Afterwards delete
-the old collection yourself: a workspace purge only reaches the configured
-collections, so a stale copy would keep deleted case data.
+with the NEW settings, before the new settings serve traffic. Under AI_STACK the
+service also copies each case by itself on first use after a switch; this does
+it for all of them up front. Deletions and purges reach every evidence
+collection that existed when the service started, so both sides may be kept.
+Delete a collection you will not switch back to.
 
 USAGE
     python scripts/reindex_chunks.py --dry-run         # list what would be done
@@ -125,7 +127,7 @@ async def _reembed(store, source, args):
         if offset is None:
             break
     print(f"Done. {done} chunk(s) copied, {failed} without a dense vector.")
-    print(f"Delete {source} once the new space is serving (workspace purges do not reach it).")
+    print(f"Delete {source} once you no longer need to switch back to it.")
 
 
 async def _run(args):

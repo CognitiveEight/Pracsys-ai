@@ -30,6 +30,7 @@ from app.llm.config import (
     load_routing,
     model_options,
     parse_profile,
+    validate_model_options,
 )
 from app.llm.errors import (
     EmbeddingError,
@@ -38,6 +39,7 @@ from app.llm.errors import (
     with_timeout,
 )
 from app.llm.providers import provider_classes
+from app.llm.stack import blocked_by_stack
 from app.llm.types import Capabilities, EmbedTask, LLMRequest, LLMResult
 
 
@@ -117,7 +119,7 @@ class ModelRouter:
         """(profile, reason) for every configured profile that cannot serve calls."""
         from app.llm.config import selectable_models
 
-        out, seen = [], set()
+        out, seen = validate_model_options(), set()
         profiles = (
             self.routing.all_profiles()
             + list(selectable_models().values())
@@ -136,10 +138,11 @@ class ModelRouter:
 
     @staticmethod
     def blocked_by_governance(profile: Profile) -> Optional[str]:
-        """Under GATE0_ENFORCE every call must go through gate0."""
+        """Under GATE0_ENFORCE every call must go through gate0; under AI_STACK
+        no call may use the other stack."""
         if getattr(settings, "gate0_enforce", False) and profile.provider != "gate0":
             return "GATE0_ENFORCE is on: direct provider calls are not allowed (use gate0:<model>)"
-        return None
+        return blocked_by_stack(profile)
 
     def chain_for(self, task: Optional[str]) -> List[Profile]:
         """The task's chain, headed by the model the user chose for this case
@@ -318,11 +321,26 @@ class ModelRouter:
         reason = self.blocked_by_governance(profile) or provider.unavailable_reason()
         if reason:
             raise EmbeddingError(f"embedding profile {profile} unavailable: {reason}")
-        out: List[List[float]] = []
-        size = max(1, int(provider.embed_batch_size or 1))
-        for i in range(0, len(texts), size):
-            out.extend(await self._embed_with_retry(provider, profile, texts[i : i + size], task))
-        return out
+        opts = model_options(profile.model)
+        size = max(1, int(opts.get("embed_batch_size") or provider.embed_batch_size or 1))
+        batches = [texts[i : i + size] for i in range(0, len(texts), size)]
+        # A model that takes one text per backend call is slow in sequence:
+        # its embed_concurrency option sends several batches at once.
+        gate = asyncio.Semaphore(max(1, int(opts.get("embed_concurrency") or 1)))
+
+        async def one(batch: List[str]) -> List[List[float]]:
+            async with gate:
+                return await self._embed_with_retry(provider, profile, batch, task)
+
+        tasks = [asyncio.create_task(one(b)) for b in batches]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:  # one failed or we were cancelled: stop paying
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return [vector for vectors in results for vector in vectors]
 
     async def _embed_with_retry(
         self, provider: Provider, profile: Profile, texts: List[str], task: EmbedTask

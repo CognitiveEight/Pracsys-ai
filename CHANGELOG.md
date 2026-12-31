@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SIM-319: draft and template Word files on S3.** `STORAGE_PROVIDER=aws`
+  keeps them in `AWS_AUDIO_BUCKET`; `AI_STACK` sets it. `downloadUrl` then has
+  the S3 host, which the backend accepts from SIM-316 on. Deleting a case
+  clears its drafts on both clouds while both buckets are configured. Unset:
+  Google, as before. `AI_STACK=aws` now needs `AWS_REGION` and
+  `AWS_AUDIO_BUCKET` to start.
 - **SIM-312: one switch, Google or AWS.** `AI_STACK=google` (Gemini, Vision,
   Speech-to-Text) or `AI_STACK=aws` (Claude and Amazon Nova embeddings through gate0, Textract,
   Transcribe) selects the whole AI side; the values are in

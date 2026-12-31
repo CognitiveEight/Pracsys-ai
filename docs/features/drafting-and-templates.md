@@ -534,7 +534,7 @@ picker in case settings.
 | AI restarted, template store empty | Suggestions arrive a little later | Requests a full snapshot and waits for it before matching |
 | Template OCR finishes after suggestions were built | A card gains a template match later | Library count change triggers a re-match of unmatched cards |
 | Matched template deleted | The card shows other matches or none | Card demoted and re-matched against the current library |
-| Draft storage bucket not configured (`GCS_DOCX_BUCKET_NAME`) | Draft shows, no Word download | Export returns nothing; Markdown still returned |
+| Draft storage bucket not configured (`GCS_DOCX_BUCKET_NAME`, or `AWS_AUDIO_BUCKET` on AWS) | Draft shows, no Word download | Export returns nothing; Markdown still returned |
 | Word export fails | Draft shows, no Word download | Returns `draftDocument` without `downloadUrl`; the backend can ask again with `draft_file_build_request` |
 | Rebuild requested for a deleted case | Rebuild fails | `draft_file_build_response` `error` / `invalid_request`; the purge stays armed |
 | Latest version has pending tracked changes (including the AI's own suggested edits) and/or comments (SIM-245) | The revision, then "N pending changes were accepted before revising."; every comment still in the file | Changes accepted, comments carried; `draft_revise_from_base accepted=` and `draft_lawyer_comments outcome=ok kept= reanchored= fallback=` |
@@ -612,7 +612,8 @@ Outbound:
 - Template DOCX skeletons and generated drafts: cloud storage
   (`GCS_DOCX_BUCKET_NAME`, the same bucket the backend uses for
   `templates/`, `letterheads/`, `avatars/` and `audio/`). AI skeletons under
-  `ai-templates/` (older ones stay under `templates/` and remain readable
+  `ai-templates/`; on AWS (`STORAGE_PROVIDER=aws`, SIM-319) both are in
+  `AWS_AUDIO_BUCKET` (older ones stay under `templates/` and remain readable
   through their stored gs:// URI); generated drafts under
   `drafts/<workspaceId>/<uuid>.docx` (SIM-211), written only through
   `app/storage/draft_files.upload_draft_docx`. The old

@@ -83,6 +83,7 @@ from app.prompts.drafting import (
     infer_document_class,
 )
 from app.core.roles import DEFAULT_WORKSPACE_ROLE
+from app.storage import object_store
 from app.processing import advocate_fill as adv
 from app.processing.draft_format import select_format_layout, without_image_links
 from app.processing.draft_markdown import (
@@ -330,7 +331,7 @@ _DOCX_MIME = (
 # `letterheads/`, `avatars/` and `audio/`. The AI's template skeletons live
 # under their own prefix so the two can never overwrite each other. Skeletons
 # saved earlier under `templates/` stay readable: each template stores its full
-# gs:// URI (`template_docx_gcs_uri`).
+# gs:// or s3:// address in `template_docx_gcs_uri` (app.storage.object_store).
 _TEMPLATE_GCS_PREFIX = "ai-templates"
 # Photo/scan template uploads that the SIM-206 reader can rebuild as .docx.
 _TEMPLATE_IMAGE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp")
@@ -755,7 +756,7 @@ async def _convert_doc_template(data: bytes) -> Optional[bytes]:
 def _template_skeleton_blob(
     user_id: str, template_id: str, scope: Optional[str], version: Any
 ) -> str:
-    """GCS object name for a template's DOCX skeleton.
+    """Object name for a template's DOCX skeleton.
 
     A global template's skeleton is shared by every lawyer and frozen per
     version, so it is keyed by template and version, never by a lawyer.
@@ -2282,7 +2283,7 @@ class DraftingAgent:
             previous_payload
             and file_hash
             and previous_payload.get("file_hash") == file_hash
-            and previous_payload.get("template_docx_gcs_uri")
+            and object_store.is_readable(previous_payload.get("template_docx_gcs_uri"))
         ):
             template_docx_gcs_uri = previous_payload.get("template_docx_gcs_uri")
         else:
@@ -2350,27 +2351,17 @@ class DraftingAgent:
             and downloaded_bytes
         ):
             try:
-                from app.core.config import settings as _settings
-                from app.storage import gcs as _gcs
-
-                bucket = getattr(_settings, "gcs_docx_bucket_name", None)
-                if bucket:
+                if object_store.bucket():
                     blob_name = _template_skeleton_blob(
                         user_id, template_id, scope, version
                     )
-                    await asyncio.to_thread(
-                        _gcs.upload_bytes,
-                        bucket,
-                        blob_name,
-                        downloaded_bytes,
-                        _DOCX_MIME,
-                        public=False,  # skeleton stays internal
+                    template_docx_gcs_uri = await asyncio.to_thread(
+                        object_store.upload, blob_name, downloaded_bytes, _DOCX_MIME
                     )
-                    template_docx_gcs_uri = f"gs://{bucket}/{blob_name}"
                 else:
                     logger.warning(
-                        "Template skeleton upload skipped — "
-                        "GCS_DOCX_BUCKET_NAME not set"
+                        "Template skeleton upload skipped — {} not set",
+                        object_store.bucket_setting(),
                     )
             except Exception as e:
                 # Non-fatal: text extraction already succeeded; only the
@@ -8986,9 +8977,10 @@ OUTPUT FORMAT:
 
         template_id = (template_id or "").strip() or None
         template_state = "none"
-        bucket = draft_bucket()
-        if not bucket:
-            logger.warning("draft_docx_build: GCS_DOCX_BUCKET_NAME not configured")
+        if not draft_bucket():
+            logger.warning(
+                "draft_docx_build: {} not configured", object_store.bucket_setting()
+            )
             return DocxBuildResult(None, "none", "upload_failed", template_state)
 
         with version_pins():
@@ -9022,7 +9014,6 @@ OUTPUT FORMAT:
                     tpl=tpl,
                     user_id=user_id,
                     template_id=template_id if tpl else None,
-                    bucket=bucket,
                     role=(role or DEFAULT_WORKSPACE_ROLE).upper(),
                 )
                 docx_bytes = await self._apply_chosen_format(docx_bytes, route=route)
@@ -9093,12 +9084,10 @@ OUTPUT FORMAT:
         ``draftDocument.content`` and the caller omits ``downloadUrl``.
         """
         try:
-            from app.core.config import settings as _settings
-
-            bucket = getattr(_settings, "gcs_docx_bucket_name", None)
-            if not bucket:
+            if not object_store.bucket():
                 logger.warning(
-                    "DOCX export skipped — GCS_DOCX_BUCKET_NAME not configured"
+                    "DOCX export skipped — {} not configured",
+                    object_store.bucket_setting(),
                 )
                 return None
 
@@ -9108,7 +9097,6 @@ OUTPUT FORMAT:
                 tpl=tpl,
                 user_id=user_id,
                 template_id=template_id,
-                bucket=bucket,
                 role=role,
                 case_summary=case_summary,
                 case_facts_brief=case_facts_brief,
@@ -9168,7 +9156,6 @@ OUTPUT FORMAT:
         tpl: Optional[Dict[str, Any]],
         user_id: str,
         template_id: Optional[str],
-        bucket: str,
         role: Optional[str] = None,
         case_summary: Optional[str] = None,
         case_facts_brief: Optional[str] = None,
@@ -9184,19 +9171,18 @@ OUTPUT FORMAT:
         """
         from app.core.config import settings as _settings
         from app.processing.docx_generator import render_markdown_to_docx
-        from app.storage import gcs as _gcs
-
 
         template_docx_bytes: Optional[bytes] = None
-        if tpl and tpl.get("template_docx_gcs_uri"):
+        # An address on the cloud no longer in use is skipped: the backfill
+        # below rebuilds the skeleton from the original file.
+        if tpl and object_store.is_readable(tpl.get("template_docx_gcs_uri")):
             try:
-                b, n = _gcs.parse_gs_uri(tpl["template_docx_gcs_uri"])
                 template_docx_bytes = await asyncio.to_thread(
-                    _gcs.download_bytes, b, n
+                    object_store.download, tpl["template_docx_gcs_uri"]
                 )
             except Exception as exc:
                 logger.warning(
-                    "Failed to fetch template skeleton from GCS "
+                    "Failed to fetch template skeleton "
                     "(template={}, uri={}): {}",
                     template_id,
                     tpl.get("template_docx_gcs_uri"),
@@ -9214,7 +9200,7 @@ OUTPUT FORMAT:
         # Lazy backfill: legacy templates ingested before this feature
         # have no `template_docx_gcs_uri`. Try one re-download via the
         # cached `source_url`; if it works, convert (PDF→DOCX) when
-        # needed and upload to GCS, then persist the URI to the
+        # needed and store it, then persist the URI to the
         # template cache for next time.
         if (
             template_docx_bytes is None
@@ -9226,7 +9212,6 @@ OUTPUT FORMAT:
                 tpl=tpl,
                 user_id=user_id,
                 template_id=template_id or "",
-                bucket=bucket,
             )
 
         # ----- Choose the DOCX render path -----
@@ -9453,9 +9438,8 @@ OUTPUT FORMAT:
         tpl: Dict[str, Any],
         user_id: str,
         template_id: str,
-        bucket: str,
     ) -> Optional[bytes]:
-        """Re-download a legacy template's bytes and persist them to GCS.
+        """Re-download a template's original bytes and store its skeleton.
 
         Best-effort: returns the bytes on success so the current render
         can use them; the cache is updated in the background so subsequent
@@ -9525,23 +9509,15 @@ OUTPUT FORMAT:
                 return None
 
         try:
-            from app.storage import gcs as _gcs
-
             blob_name = _template_skeleton_blob(
                 user_id, template_id, tpl.get("scope"), tpl.get("version")
             )
-            await asyncio.to_thread(
-                _gcs.upload_bytes,
-                bucket,
-                blob_name,
-                content,
-                _DOCX_MIME,
-                public=False,
+            new_uri = await asyncio.to_thread(
+                object_store.upload, blob_name, content, _DOCX_MIME
             )
-            new_uri = f"gs://{bucket}/{blob_name}"
         except Exception as exc:
             logger.warning(
-                "Lazy template upload to GCS failed (template={}): {}",
+                "Lazy template upload failed (template={}): {}",
                 template_id,
                 exc,
             )

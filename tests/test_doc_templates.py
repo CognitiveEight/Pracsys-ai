@@ -293,7 +293,7 @@ async def test_lazy_backfill_converts_a_doc(monkeypatch, ingest_env):
     monkeypatch.setattr(drafting_module, "_convert_doc_template", convert)
     out = await _agent()._lazy_backfill_template_skeleton(
         tpl={"extension": "doc", "source_url": "https://storage.example/tpl", "name": "Fictional"},
-        user_id="user_fictional", template_id="tpl_fictional", bucket="fictional-bucket",
+        user_id="user_fictional", template_id="tpl_fictional",
     )
     assert out == converted
     assert ingest_env["uploads"] == [converted]
@@ -306,7 +306,7 @@ async def test_lazy_backfill_gives_up_when_conversion_fails(monkeypatch, ingest_
     monkeypatch.setattr(drafting_module, "_convert_doc_template", convert)
     out = await _agent()._lazy_backfill_template_skeleton(
         tpl={"extension": "doc", "source_url": "https://storage.example/tpl", "name": "Fictional"},
-        user_id="user_fictional", template_id="tpl_fictional", bucket="fictional-bucket",
+        user_id="user_fictional", template_id="tpl_fictional",
     )
     assert out is None
     assert ingest_env["uploads"] == []
@@ -446,7 +446,7 @@ async def test_lazy_backfill_records_the_skeleton(monkeypatch, ingest_env):
     monkeypatch.setattr(drafting_module, "_convert_doc_template", convert)
     await _agent()._lazy_backfill_template_skeleton(
         tpl={"extension": "doc", "source_url": "https://storage.example/tpl", "name": "Fictional"},
-        user_id="user_fictional", template_id="tpl_fictional", bucket="fictional-bucket",
+        user_id="user_fictional", template_id="tpl_fictional",
     )
     assert seen == [FAKE_DOC]
     puts = ingest_env["store"].puts

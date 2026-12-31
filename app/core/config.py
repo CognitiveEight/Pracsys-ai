@@ -46,9 +46,9 @@ class Settings(BaseSettings):
     # individual settings apply. Switching needs a restart.
     ai_stack: Optional[Literal["google", "aws"]] = None
 
-    @field_validator("ai_stack", mode="before")
+    @field_validator("ai_stack", "storage_provider", mode="before")
     @classmethod
-    def _normalise_ai_stack(cls, value):
+    def _normalise_provider_word(cls, value):
         return (str(value).strip().lower() or None) if value is not None else None
 
     # Application Configuration
@@ -524,7 +524,11 @@ class Settings(BaseSettings):
     # chosen here. "aws" uses AWS_REGION and the standard AWS credential chain.
     ocr_provider: Literal["google", "aws"] = "google"
     speech_provider: Literal["google", "aws"] = "google"
-    # Amazon Transcribe reads audio from S3: a private bucket in AWS_REGION.
+    # Where draft and template Word files are kept (SIM-319): "google"
+    # (GCS_DOCX_BUCKET_NAME) or "aws" (AWS_AUDIO_BUCKET). Unset: google.
+    storage_provider: Optional[Literal["google", "aws"]] = None
+    # The one S3 bucket of this service, private and in AWS_REGION: Word files
+    # with STORAGE_PROVIDER=aws, and temporary audio for Amazon Transcribe.
     # Clips are deleted after each job; also set a 1-day expiry rule on
     # transcribe_audio_temp/ in case a job is abandoned.
     aws_audio_bucket: Optional[str] = None

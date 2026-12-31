@@ -43,12 +43,12 @@ def blocked_by_stack(profile: Profile) -> Optional[str]:
 
 
 def service_problems() -> List[str]:
-    """OCR/speech settings that belong to the other stack."""
+    """OCR, speech and storage settings that belong to the other stack."""
     stack = current_stack()
     if stack is None:
         return []
     return [
         f"AI_STACK={stack} but {name.upper()}={getattr(settings, name)}"
-        for name in ("ocr_provider", "speech_provider")
+        for name in ("ocr_provider", "speech_provider", "storage_provider")
         if getattr(settings, name) != stack
     ]
